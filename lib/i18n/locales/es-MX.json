@@ -3539,6 +3539,7 @@
       "loading": "Synchronizing this file and its permissions. Please wait."
     },
     "toolDetails": {
+      "readOpening": "Consultar la conversación inicial",
       "input": "Input",
       "progress": "Progress",
       "output": "Output",
@@ -3593,10 +3594,12 @@
       "open": "Open application",
       "restart": "Restart application",
       "newTab": "Abrir vista previa temporal en otra pestaña",
-      "saveFirst": "Wait for your edits to save before opening the application.",
-      "wait": "Wait for the environment, Agent or assessment to finish.",
+      "unsaved": "La vista previa muestra el último código guardado.",
+      "assessing": "Las pruebas están usando el entorno de la aplicación. La vista previa se reanudará cuando terminen.",
+      "workspaceBusy": "El espacio de trabajo está en uso. La vista previa se reanudará cuando esté libre.",
+      "wait": "Esperando a que el entorno de la aplicación esté disponible.",
       "notice": "Ejecuta el código guardado. La vista previa abierta se actualiza al terminar el trabajo.",
-      "changed": "Saved sources changed after this application started. Restart to try the current version.",
+      "changed": "Se muestra una versión guardada anteriormente.",
       "expired": "Application access expired. Reopen to renew it.",
       "reopen": "Reopen application",
       "starting": "Starting your application…",
@@ -3810,6 +3813,11 @@
     "cast": {
       "title": "The companions on this project",
       "hint": "All four are waiting for you at the workbench.",
+      "returningMentor": {
+        "part": "Discusión y reflexión",
+        "line": "Primero hablaremos del problema y de tus opciones. Cuando tu proyecto esté listo, revisaremos tus decisiones y sus resultados.",
+        "hint": "Los tres te esperamos en el espacio de trabajo."
+      },
       "discussion": {
         "part": "Explaining and deciding",
         "line": "I start with you: we look at the problem until it is clear, then decide what to do."

@@ -3539,6 +3539,7 @@
       "loading": "Synchronizing this file and its permissions. Please wait."
     },
     "toolDetails": {
+      "readOpening": "مراجعة النقاش الافتتاحي",
       "input": "Input",
       "progress": "Progress",
       "output": "Output",
@@ -3593,10 +3594,12 @@
       "open": "Open application",
       "restart": "Restart application",
       "newTab": "فتح المعاينة المؤقتة في علامة تبويب جديدة",
-      "saveFirst": "Wait for your edits to save before opening the application.",
-      "wait": "Wait for the environment, Agent or assessment to finish.",
+      "unsaved": "تعرض المعاينة آخر نسخة محفوظة من الشيفرة.",
+      "assessing": "تستخدم الاختبارات بيئة التطبيق. ستُستأنف المعاينة عند توفرها.",
+      "workspaceBusy": "مساحة العمل قيد الاستخدام. ستُستأنف المعاينة عند توفرها.",
+      "wait": "بانتظار توفر بيئة التطبيق.",
       "notice": "يشغّل الكود المحفوظ. تُحدَّث المعاينة المفتوحة تلقائيًا عند انتهاء العمل.",
-      "changed": "Saved sources changed after this application started. Restart to try the current version.",
+      "changed": "المعروض نسخة محفوظة سابقة.",
       "expired": "Application access expired. Reopen to renew it.",
       "reopen": "Reopen application",
       "starting": "Starting your application…",
@@ -3810,6 +3813,11 @@
     "cast": {
       "title": "The companions on this project",
       "hint": "All four are waiting for you at the workbench.",
+      "returningMentor": {
+        "part": "النقاش والمراجعة",
+        "line": "سنناقش أولًا المشكلة والخيارات المتاحة لك. وعندما يكتمل مشروعك، سنراجع معًا ما اخترته والنتائج التي توصلت إليها.",
+        "hint": "نحن الثلاثة بانتظارك في مساحة العمل."
+      },
       "discussion": {
         "part": "Explaining and deciding",
         "line": "I start with you: we look at the problem until it is clear, then decide what to do."
