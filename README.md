@@ -255,9 +255,34 @@ server refuses to start and tells you how to provide one (see
 pnpm build && DATABASE_URL=postgres://... pnpm start
 ```
 
-Keep the server running as a long-running process (a process manager or a
-container): course generation runs inside it and continues after the browser
-leaves the page. See the
+By default Next.js also runs the background workers (`OPENMAIC_RUNTIME_MODE=embedded`).
+To run them in a separate Node process from a source checkout, set
+`OPENMAIC_RUNTIME_MODE=external` on the web server and start `pnpm runtime` in
+a second terminal from the same directory. The worker reads `.env.local` if
+present. Give both processes the same database, persistent `data/` directory,
+instance secret, model configuration, storage settings and feature flags.
+The worker always runs the enabled schedules, even with `external` set. Keep it
+running while the web server accepts jobs. In external mode jobs wait for a
+worker to pick them up on its next scan. Restart Next with the default setting
+to return to one process.
+
+`pnpm runtime` also serves the Runtime HTTP API (see [`runtime/README.md`](runtime/README.md)).
+It listens on `127.0.0.1` and writes its address and a local token to
+`data/runtime/connection.json`, readable by its owner only.
+
+The `openmaic` command line uses that API to create courses without the web app:
+
+```bash
+pnpm openmaic serve                                     # runs the runtime, unless one is running
+pnpm openmaic generate "Teach photosynthesis" --follow  # in a second terminal
+pnpm openmaic runs confirm <id>                         # confirms the outline
+```
+
+A generation goes on in the runtime when the command is closed;
+`pnpm openmaic runs follow <id>` shows it again. See [`cli/README.md`](cli/README.md).
+
+Use a process manager or container to keep the server and any separate worker
+running so generation can continue after the browser leaves the page. See the
 [Deployment guide](packages/docs/content/docs/deployment.mdx) for the required
 configuration and for upgrading from 1.1.x.
 
