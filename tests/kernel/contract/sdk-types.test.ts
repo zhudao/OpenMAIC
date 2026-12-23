@@ -51,6 +51,18 @@ type SdkTypes = {
   RetryGenerationBody: Sdk.RetryGenerationBody;
   GenerationEvent: Sdk.GenerationEvent;
   GenerationStreamFrame: Sdk.GenerationStreamFrame;
+  CourseListItem: Sdk.CourseListItem;
+  CourseList: Sdk.CourseList;
+  CourseSceneEntry: Sdk.CourseSceneEntry;
+  CourseSnapshot: Sdk.CourseSnapshot;
+  CourseScene: Sdk.CourseScene;
+  CourseScenes: Sdk.CourseScenes;
+  CreateCourseBody: Sdk.CreateCourseBody;
+  RenameCourseBody: Sdk.RenameCourseBody;
+  MoveCourseBody: Sdk.MoveCourseBody;
+  Folder: Sdk.Folder;
+  FolderList: Sdk.FolderList;
+  FolderNameBody: Sdk.FolderNameBody;
   ResourceChanged: Sdk.ResourceChanged;
   NotificationFrame: Sdk.NotificationFrame;
   ConnectionFile: Sdk.ConnectionFile;
@@ -137,8 +149,8 @@ describe('runtime SDK types', () => {
 
     typeOnly(async () => {
       const receipt = await client.retryGeneration({ id: 'x', idempotencyKey: 'k', body: {} });
-      // @ts-expect-error a receipt carries no state; read the snapshot
-      void receipt.state;
+      // @ts-expect-error a receipt carries no outline; read the snapshot
+      void receipt.outline;
       const snapshot = await client.getGenerationSnapshot({ id: 'x' });
       // @ts-expect-error states are a closed set
       const state: 'running' = snapshot.state;

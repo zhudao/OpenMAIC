@@ -11,7 +11,10 @@ const SIGNAL_EXIT_TIMEOUT_MS = 30_000;
 /** After a signal, how long Next.js may keep finishing open requests once the shutdown is done. */
 const HTTP_CLOSE_GRACE_MS = 10_000;
 
-export async function registerNode(role: 'next' | 'standalone' = 'next'): Promise<void> {
+export async function registerNode(
+  role: 'next' | 'standalone' = 'next',
+  requireWorkers = false,
+): Promise<void> {
   const { warnIfDefaultDatabasePasswordIsPublished } =
     await import('@/lib/server/database-password-warning');
   warnIfDefaultDatabasePasswordIsPublished();
@@ -24,7 +27,7 @@ export async function registerNode(role: 'next' | 'standalone' = 'next'): Promis
   // one line with the original message, anything else with its stack. The
   // rethrow is reached only where the exit is stubbed (tests).
   try {
-    await validateBootConfiguration();
+    await validateBootConfiguration(role);
   } catch (error) {
     const { exitOnBootFailure } = await import('@/lib/server/boot-failure');
     await exitOnBootFailure(error);
@@ -195,7 +198,12 @@ export async function registerNode(role: 'next' | 'standalone' = 'next'): Promis
   };
 
   if (role === 'standalone' || process.env.OPENMAIC_RUNTIME_MODE?.trim() !== 'external') {
-    await startBackgroundWorkers(workers, retireOnSchemaRefusal, () => !!shutdownPromise);
+    await startBackgroundWorkers(
+      workers,
+      retireOnSchemaRefusal,
+      () => !!shutdownPromise,
+      requireWorkers,
+    );
   }
 
   // Next.js handles SIGTERM/SIGINT itself: it stops accepting connections,
@@ -228,7 +236,7 @@ export async function registerNode(role: 'next' | 'standalone' = 'next'): Promis
  * not start with, and the throw stops the process (see `register`). Warnings (the unset ACCESS_CODE warning, the model-routing
  * checks) are not here and never stop the process.
  */
-async function validateBootConfiguration(): Promise<void> {
+async function validateBootConfiguration(role: 'next' | 'standalone'): Promise<void> {
   // Each check runs through runConfigurationCheck, so only what the check
   // itself throws is reported as a refused configuration; a module that fails
   // to load is reported as a startup failure, with its stack.
@@ -247,6 +255,13 @@ async function validateBootConfiguration(): Promise<void> {
       throw new Error('OPENMAIC_RUNTIME_MODE must be embedded or external');
     }
   });
+  if (role === 'next') {
+    const { isRuntimeExternal, readExternalEndpoint } =
+      await import('@/lib/server/runtime-forward/endpoint');
+    runConfigurationCheck(() => {
+      if (isRuntimeExternal()) readExternalEndpoint();
+    });
+  }
   const { pblIdleTimeoutMs, pblArchiveFailureGraceMs } =
     await import('@/lib/server/pbl-v3/lifecycle-config');
   runConfigurationCheck(() => pblIdleTimeoutMs());

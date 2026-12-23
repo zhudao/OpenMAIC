@@ -19,6 +19,10 @@ export interface RuntimeRequestContext<Id extends OperationId = OperationId> {
   readonly body: Operation<Id> extends { body: infer Schema extends TSchema }
     ? Static<Schema>
     : undefined;
+  /** The operation's query parameters, converted and checked against its schema. */
+  readonly query: Operation<Id> extends { query: infer Schema extends TSchema }
+    ? Static<Schema>
+    : undefined;
   /** A command's key, checked against its schema. */
   readonly idempotencyKey: Operation<Id> extends { command: true } ? string : undefined;
   /** Where a stream operation starts: the frames after this seq. 0 is the beginning. */
@@ -77,7 +81,7 @@ export interface ErrorResult {
   readonly kind: 'error';
   readonly status: number;
   readonly error: ErrorBody['error'];
-  readonly headers?: Readonly<Record<string, string>>;
+  readonly headers?: Readonly<Record<string, string | string[]>>;
 }
 
 export type OperationHandler<Id extends OperationId> = (
@@ -98,7 +102,7 @@ export function refuse(
   status: number,
   code: string,
   message: string,
-  headers?: Record<string, string>,
+  headers?: ErrorResult['headers'],
 ): ErrorResult {
   return { kind: 'error', status, error: { code, message }, ...(headers ? { headers } : {}) };
 }
