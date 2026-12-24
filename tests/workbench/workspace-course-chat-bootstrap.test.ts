@@ -37,7 +37,7 @@ const mocks = vi.hoisted(() => ({
   requestFullFetch: vi.fn(),
   updateSessions: vi.fn(),
   updateSessionTitle: vi.fn(),
-  renameWorkbenchSession: vi.fn(),
+  renameSession: vi.fn(),
   toastError: vi.fn(),
   classroomMounts: 0,
   classroomProps: null as Record<string, unknown> | null,
@@ -52,7 +52,6 @@ const mocks = vi.hoisted(() => ({
   },
   ownerClient: null as null | {
     emitSessionStatus: (sessionId: string) => void;
-    emitSessionTitle: (sessionId: string, title: string | null) => void;
     reconcileSessions: (rows: readonly MockSessionRow[]) => void;
   },
   unconfirmedSessionTitles: new Map<string, string | null>(),
@@ -120,16 +119,24 @@ vi.mock('@/lib/workbench/session-store', () => {
     setSessionTitle: mocks.setSessionTitle,
   });
   return {
+    sessionBuildsCourse: () => false,
     useWorkbenchStore: Object.assign(
       (selector: (value: Record<string, unknown>) => unknown) => selector(state()),
       { getState: state },
     ),
-    renameWorkbenchSession: mocks.renameWorkbenchSession,
+  };
+});
+vi.mock('@/lib/workbench/session-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/workbench/session-client')>();
+  return {
+    ...actual,
+    workbenchSessions: { ...actual.workbenchSessions, renameSession: mocks.renameSession },
   };
 });
 vi.mock('@/lib/store/stage', () => ({
   useStageStore: (selector: (state: Record<string, unknown>) => unknown) =>
     selector({ isOwner: true, stage: mocks.loadedStage }),
+  settlePendingStageSave: () => Promise.resolve(),
 }));
 vi.mock('@/lib/workbench/use-workbench-session', () => ({
   useStageFreshnessSync: vi.fn(),
@@ -155,7 +162,6 @@ vi.mock('@/lib/workbench/owner-session-client', () => ({
     constructor(
       private readonly options: {
         onSessions: (rows: readonly MockSessionRow[], source?: 'incremental' | 'snapshot') => void;
-        onSessionTitle?: (sessionId: string, title: string | null) => void;
         onState: (state: 'loading' | 'ready' | 'error') => void;
       },
     ) {}
@@ -193,14 +199,6 @@ vi.mock('@/lib/workbench/owner-session-client', () => ({
     emitSessionStatus(sessionId: string) {
       this.sessions = this.sessions.map((session) =>
         session.id === sessionId ? { ...session, status: 'succeeded' as const } : session,
-      );
-      this.options.onSessions(this.sessions);
-    }
-    emitSessionTitle(sessionId: string, title: string | null) {
-      if (this.titleMutations.has(sessionId)) return;
-      this.options.onSessionTitle?.(sessionId, title);
-      this.sessions = this.sessions.map((session) =>
-        session.id === sessionId ? { ...session, title } : session,
       );
       this.options.onSessions(this.sessions);
     }
@@ -293,6 +291,7 @@ vi.mock('@/components/workbench/workspace/ResizeHandle', () => ({ ResizeHandle: 
 
 import { WorkbenchShellExtensionsProvider } from '@/lib/workbench/shell-extensions';
 import { WorkspaceShell } from '@/components/workbench/workspace/WorkspaceShell';
+import { useWorkbenchStream } from '@/lib/workbench/use-workbench-session';
 import {
   CHAT_COLLAPSED_STORAGE_KEY,
   CLASSROOM_COLLAPSED_STORAGE_KEY,
@@ -400,7 +399,7 @@ beforeEach(() => {
   mocks.requestFullFetch.mockClear();
   mocks.updateSessions.mockClear();
   mocks.updateSessionTitle.mockClear();
-  mocks.renameWorkbenchSession.mockReset();
+  mocks.renameSession.mockReset();
   mocks.toastError.mockReset();
   mocks.setSessionTitle.mockReset();
   mocks.setSessionTitle.mockImplementation((title: string | null) => {
@@ -410,7 +409,6 @@ beforeEach(() => {
   mocks.startFirstMessage.mockResolvedValue({
     sessionId: 'session-new',
     elementRefsAccepted: true,
-    courseRefsAccepted: true,
   });
   vi.stubGlobal(
     'fetch',
@@ -468,7 +466,7 @@ describe('a course opened without a conversation', () => {
     expect(mocks.startFirstMessage).not.toHaveBeenCalled();
     // …and no session-creating request went out behind its back either.
     expect(fetch).not.toHaveBeenCalledWith(
-      '/api/agent/sessions',
+      '/api/v1/sessions',
       expect.objectContaining({ method: 'POST' }),
     );
     // The classroom is never taken off screen for any of it.
@@ -540,7 +538,7 @@ describe('a course opened without a conversation', () => {
     });
 
     expect(mocks.startFirstMessage).toHaveBeenCalledWith({
-      stageId: 'stage-1',
+      courseId: 'stage-1',
       text: '把第三页换个例子',
       materials: [],
       elementRefs: [],
@@ -990,7 +988,7 @@ describe('a new conversation beside an open classroom', () => {
     // Still nothing created: the first message mints the session.
     expect(mocks.startFirstMessage).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalledWith(
-      '/api/agent/sessions',
+      '/api/v1/sessions',
       expect.objectContaining({ method: 'POST' }),
     );
   });
@@ -1231,7 +1229,7 @@ describe('a new conversation is a live composer, not a loading pane', () => {
     expect(draft()).not.toBeNull();
     expect(mocks.startFirstMessage).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalledWith(
-      '/api/agent/sessions',
+      '/api/v1/sessions',
       expect.objectContaining({ method: 'POST' }),
     );
     // No session meta fetch either: there is no session to fetch.
@@ -1410,7 +1408,7 @@ describe('renaming a conversation from the workspace shell', () => {
     )?.title;
 
   it('keeps a changed title in the owner snapshot through a later status event', async () => {
-    mocks.renameWorkbenchSession.mockResolvedValue('New title');
+    mocks.renameSession.mockResolvedValue('New title');
     await renderNamedSession();
 
     await act(async () => {
@@ -1431,7 +1429,7 @@ describe('renaming a conversation from the workspace shell', () => {
   });
 
   it('reconciles a refused title in case the response was lost after commit', async () => {
-    mocks.renameWorkbenchSession.mockRejectedValue(new Error('500'));
+    mocks.renameSession.mockRejectedValue(new Error('500'));
     await renderNamedSession();
 
     await act(async () => {
@@ -1452,9 +1450,7 @@ describe('renaming a conversation from the workspace shell', () => {
   it('persists a queued undo after the first PATCH response fails ambiguously', async () => {
     const first = deferred<string | null>();
     const second = deferred<string | null>();
-    mocks.renameWorkbenchSession
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(second.promise);
+    mocks.renameSession.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     await renderNamedSession();
 
     let renameA!: Promise<string | null>;
@@ -1464,16 +1460,16 @@ describe('renaming a conversation from the workspace shell', () => {
       restoreOld = rename()('session-1', 'Old title');
       await Promise.resolve();
     });
-    expect(mocks.renameWorkbenchSession).toHaveBeenCalledTimes(1);
-    expect(mocks.renameWorkbenchSession).toHaveBeenLastCalledWith('session-1', 'Title A');
+    expect(mocks.renameSession).toHaveBeenCalledTimes(1);
+    expect(mocks.renameSession).toHaveBeenLastCalledWith('session-1', 'Title A');
 
     await act(async () => {
       first.reject(new Error('lost response'));
       await renameA;
       await Promise.resolve();
     });
-    expect(mocks.renameWorkbenchSession).toHaveBeenCalledTimes(2);
-    expect(mocks.renameWorkbenchSession).toHaveBeenLastCalledWith('session-1', 'Old title');
+    expect(mocks.renameSession).toHaveBeenCalledTimes(2);
+    expect(mocks.renameSession).toHaveBeenLastCalledWith('session-1', 'Old title');
 
     await act(async () => {
       second.resolve('Old title');
@@ -1488,7 +1484,7 @@ describe('renaming a conversation from the workspace shell', () => {
       ['Title B', deferred<string | null>()],
       ['Title C', deferred<string | null>()],
     ]);
-    mocks.renameWorkbenchSession.mockImplementation(
+    mocks.renameSession.mockImplementation(
       (_sessionId: string, title: string | null) => requests.get(title ?? '')!.promise,
     );
     await renderNamedSession();
@@ -1500,7 +1496,7 @@ describe('renaming a conversation from the workspace shell', () => {
       renameB = rename()('session-1', 'Title B');
       await Promise.resolve();
     });
-    expect(mocks.renameWorkbenchSession.mock.calls.map((call) => call[1])).toEqual(['Title A']);
+    expect(mocks.renameSession.mock.calls.map((call) => call[1])).toEqual(['Title A']);
 
     await act(async () => root?.unmount());
     root = null;
@@ -1515,7 +1511,7 @@ describe('renaming a conversation from the workspace shell', () => {
       await Promise.resolve();
     });
     // A component replacement must not create a second writer for this session.
-    expect(mocks.renameWorkbenchSession.mock.calls.map((call) => call[1])).toEqual(['Title A']);
+    expect(mocks.renameSession.mock.calls.map((call) => call[1])).toEqual(['Title A']);
 
     await act(async () => {
       requests.get('Title A')!.resolve('Title A');
@@ -1523,17 +1519,14 @@ describe('renaming a conversation from the workspace shell', () => {
       await Promise.resolve();
     });
     expect(mocks.setSessionTitle).not.toHaveBeenCalledWith('Title A');
-    expect(mocks.renameWorkbenchSession.mock.calls.map((call) => call[1])).toEqual([
-      'Title A',
-      'Title B',
-    ]);
+    expect(mocks.renameSession.mock.calls.map((call) => call[1])).toEqual(['Title A', 'Title B']);
 
     await act(async () => {
       requests.get('Title B')!.reject(new Error('retired request failed'));
       await renameB;
       await Promise.resolve();
     });
-    expect(mocks.renameWorkbenchSession.mock.calls.map((call) => call[1])).toEqual([
+    expect(mocks.renameSession.mock.calls.map((call) => call[1])).toEqual([
       'Title A',
       'Title B',
       'Title C',
@@ -1551,9 +1544,7 @@ describe('renaming a conversation from the workspace shell', () => {
   it('rolls a refused second rename back to the first committed title', async () => {
     const first = deferred<string | null>();
     const second = deferred<string | null>();
-    mocks.renameWorkbenchSession
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(second.promise);
+    mocks.renameSession.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     await renderNamedSession();
 
     let renameA!: Promise<string | null>;
@@ -1563,14 +1554,14 @@ describe('renaming a conversation from the workspace shell', () => {
       renameB = rename()('session-1', 'Title B');
       await Promise.resolve();
     });
-    expect(mocks.renameWorkbenchSession).toHaveBeenCalledTimes(1);
+    expect(mocks.renameSession).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       first.resolve('Title A');
       await renameA;
       await Promise.resolve();
     });
-    expect(mocks.renameWorkbenchSession).toHaveBeenLastCalledWith('session-1', 'Title B');
+    expect(mocks.renameSession).toHaveBeenLastCalledWith('session-1', 'Title B');
 
     await act(async () => {
       second.reject(new Error('500'));
@@ -1596,23 +1587,6 @@ describe('owner title projection in the workspace shell', () => {
     mocks.searchParams = new URLSearchParams('session=session-1');
     mocks.store.sessionId = 'session-1';
     mocks.store.sessionTitle = 'Attached title';
-  });
-
-  it.each([
-    { name: 'rename', initial: 'Attached title', next: 'Event title' },
-    { name: 'equal-value clear', initial: null, next: null },
-  ])('syncs a title-event $name to the rail and attached header', async ({ initial, next }) => {
-    mocks.store.sessionTitle = initial;
-    mocks.sessionRows = [session('session-1', initial)];
-    await render();
-    mocks.setSessionTitle.mockClear();
-
-    await act(async () => mocks.ownerClient?.emitSessionTitle('session-1', next));
-
-    expect(
-      (mocks.railProps?.sessions as readonly { id: string; title?: string | null }[])[0]?.title,
-    ).toBe(next);
-    expect(mocks.setSessionTitle).toHaveBeenCalledWith(next);
   });
 
   it.each([
@@ -1728,6 +1702,23 @@ describe('the global search', () => {
   });
 });
 
+describe('a conversation that is gone from the server', () => {
+  it.each([
+    ['session=session-1', '/workspace'],
+    ['session=session-1&course=stage-1', '/workspace?course=stage-1'],
+  ])('is left without a way back to it: %s', async (search, left) => {
+    mocks.searchParams = new URLSearchParams(search);
+    mocks.store.sessionId = 'session-1';
+    await render();
+    const gone = vi.mocked(useWorkbenchStream).mock.lastCall![1]!;
+    await act(async () => gone('session-of-before'));
+    expect(mocks.routerReplace).not.toHaveBeenCalled();
+    await act(async () => gone('session-1'));
+    expect(mocks.routerReplace).toHaveBeenLastCalledWith(left);
+    expect(mocks.routerPush).not.toHaveBeenCalled();
+  });
+});
+
 describe('the knowledge base page', () => {
   const libraryShown = () =>
     container?.querySelector('[data-testid="pro-workspace-library"]') !== null;
@@ -1785,7 +1776,6 @@ describe('the knowledge base page', () => {
     const started = deferred<{
       sessionId: string;
       elementRefsAccepted: boolean;
-      courseRefsAccepted: boolean;
     }>();
     mocks.startFirstMessage.mockReturnValue(started.promise);
     await render();
@@ -1800,7 +1790,6 @@ describe('the knowledge base page', () => {
       started.resolve({
         sessionId: 'session-new',
         elementRefsAccepted: true,
-        courseRefsAccepted: true,
       });
       await sent;
     });
@@ -1843,6 +1832,16 @@ describe('the knowledge base page', () => {
     await act(async () => (mocks.railProps?.onSessionDeleted as (id: string) => void)('session-1'));
     expect(mocks.routerReplace).toHaveBeenLastCalledWith('/workspace?course=stage-1&view=library');
     expect(mocks.routerPush).toHaveBeenCalledTimes(1);
+    expect(libraryShown()).toBe(true);
+  });
+
+  it('does not close when the conversation under it is gone from the server', async () => {
+    mocks.searchParams = new URLSearchParams('session=session-1');
+    mocks.store.sessionId = 'session-1';
+    await render();
+    await openLibrary();
+    await act(async () => vi.mocked(useWorkbenchStream).mock.lastCall![1]!('session-1'));
+    expect(mocks.routerReplace).toHaveBeenLastCalledWith('/workspace?view=library');
     expect(libraryShown()).toBe(true);
   });
 

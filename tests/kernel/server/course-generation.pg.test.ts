@@ -22,22 +22,52 @@ import {
   type RuntimeClient,
 } from '@/runtime/contract/generated/sdk';
 
+import { bundle } from '@/scripts/build-runtime.mjs';
+
 import { closeLoopbackServers } from '../../helpers/loopback-servers';
 import { startFakeModel, type FakeModel } from './_model';
 
 const SCHEMA = 'openmaic_runtime_course_test';
 const BOOT_TIMEOUT_MS = 90_000;
 
+// Inside the checkout, from where node_modules is found.
+const hostBuild = path.resolve(`dist/test-host-${process.pid}`);
+
 const isEvent = (frame: GenerationStreamFrame): frame is GenerationEvent => 'generationId' in frame;
 
 describe.skipIf(!process.env.PG_CONTRACT_URL)('a course through the runtime process', () => {
   let directory: string;
+  let env: Record<string, string>;
   let admin: Pool;
   let model: FakeModel;
   let child: ChildProcess;
   let exited: Promise<number | null>;
   let output = '';
   let client: RuntimeClient;
+
+  async function start(entry: string) {
+    const file = env.OPENMAIC_RUNTIME_CONNECTION_FILE;
+    // On Windows `kill` leaves the file of the runtime before this one behind.
+    fs.rmSync(file, { force: true });
+    output = '';
+    child = spawn(process.execPath, ['--enable-source-maps', entry], {
+      cwd: process.cwd(),
+      env: env as NodeJS.ProcessEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout!.on('data', (chunk) => (output += chunk));
+    child.stderr!.on('data', (chunk) => (output += chunk));
+    exited = new Promise((resolve) => child.once('exit', resolve));
+    const deadline = Date.now() + BOOT_TIMEOUT_MS;
+    while (!fs.existsSync(file)) {
+      if (child.exitCode !== null || Date.now() > deadline) {
+        throw new Error(`The runtime did not start:\n${output}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const { url, token } = JSON.parse(fs.readFileSync(file, 'utf8')) as ConnectionFile;
+    client = createRuntimeClient({ baseUrl: url, token });
+  }
 
   beforeAll(async () => {
     // Here and not in the suite's body, which also runs when the suite is skipped.
@@ -62,38 +92,18 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('a course through the runtime proc
         '',
       ].join('\n'),
     );
-    const file = path.join(directory, 'connection.json');
     const databaseUrl = new URL(contractUrl);
     databaseUrl.searchParams.set('options', `-c search_path=${SCHEMA}`);
-    child = spawn(
-      process.execPath,
-      ['--import', 'tsx', '--import', './eval/shared/node-conditions.mjs', 'runtime/main.ts'],
-      {
-        cwd: process.cwd(),
-        env: {
-          PATH: process.env.PATH ?? '',
-          HOME: directory,
-          DATABASE_URL: databaseUrl.href,
-          OPENMAIC_CONFIG: config,
-          OPENMAIC_SECRET_KEY: Buffer.alloc(32, 7).toString('base64'),
-          OPENMAIC_RUNTIME_CONNECTION_FILE: file,
-          ALLOW_LOCAL_NETWORKS: 'true',
-        } as Record<string, string> as NodeJS.ProcessEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-    child.stdout!.on('data', (chunk) => (output += chunk));
-    child.stderr!.on('data', (chunk) => (output += chunk));
-    exited = new Promise((resolve) => child.once('exit', resolve));
-    const deadline = Date.now() + BOOT_TIMEOUT_MS;
-    while (!fs.existsSync(file)) {
-      if (child.exitCode !== null || Date.now() > deadline) {
-        throw new Error(`The runtime did not start:\n${output}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    const { url, token } = JSON.parse(fs.readFileSync(file, 'utf8')) as ConnectionFile;
-    client = createRuntimeClient({ baseUrl: url, token });
+    env = {
+      PATH: process.env.PATH ?? '',
+      HOME: directory,
+      DATABASE_URL: databaseUrl.href,
+      OPENMAIC_CONFIG: config,
+      OPENMAIC_SECRET_KEY: Buffer.alloc(32, 7).toString('base64'),
+      OPENMAIC_RUNTIME_CONNECTION_FILE: path.join(directory, 'connection.json'),
+      ALLOW_LOCAL_NETWORKS: 'true',
+    };
+    await start('runtime/run.mjs');
   }, BOOT_TIMEOUT_MS + 10_000);
 
   afterAll(async () => {
@@ -103,6 +113,7 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('a course through the runtime proc
     await admin?.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
     await admin?.end();
     fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(hostBuild, { recursive: true, force: true });
   });
 
   it('starts, is followed across a disconnect, confirmed and completed', async () => {
@@ -191,6 +202,9 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('a course through the runtime proc
       .toMatchObject({ resource: { type: 'course', id: course.id }, resourceSeq: course.seq });
     expect(changes().map((change) => change.seq)).toEqual(changes().map((_, index) => index + 1));
 
+    // Windows has no SIGTERM: `kill` ends the process at once.
+    if (process.platform === 'win32') return;
+
     // Stopping ends the open stream cleanly, and does not wait for it.
     const stopped = performance.now();
     child.kill('SIGTERM');
@@ -198,5 +212,15 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('a course through the runtime proc
     // 128 + SIGTERM, how the exit hold of the workers ends the process.
     expect(await exited).toBe(143);
     expect(performance.now() - stopped).toBeLessThan(10_000);
+  }, 90_000);
+
+  it('asks the hooks of a host that built its own entry', async () => {
+    child.kill('SIGTERM');
+    await exited;
+    await bundle({ main: 'tests/kernel/build/_host.ts' }, hostBuild);
+    await start(path.join(hostBuild, 'main.mjs'));
+    await expect(
+      client.startGeneration({ idempotencyKey: 'refused', body: { requirement: 'Teach tides' } }),
+    ).rejects.toMatchObject({ status: 402, code: 'NO_CREDITS' });
   }, 90_000);
 });

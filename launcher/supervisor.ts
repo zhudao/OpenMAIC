@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { openInstance } from './postgres/instance';
+import { currentBundle } from '../runtime/bundle.mjs';
 import { check, exists, privatePath, read, type Options } from './postgres/files';
 
 interface Launch extends Options {
@@ -31,7 +32,6 @@ export interface Ready {
 
 const host = '127.0.0.1';
 const preload = pathToFileURL(join(__dirname, 'lifetime.mjs')).href;
-const entry = join(__dirname, 'child.ts');
 const project = resolve(__dirname, '..');
 const gateway = join(project, 'scripts/sandbox-preview-gateway.mjs');
 
@@ -112,7 +112,7 @@ async function capabilities(url: string, owner: string, signal: AbortSignal, tok
   const response = await fetch(url, {
     headers: token ? { authorization: 'Bearer ' + token } : {},
     redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
+    signal,
   });
   check(response.ok, `Readiness failed (HTTP ${response.status}).`);
   const data = await response.json();
@@ -150,11 +150,15 @@ export async function supervise(options: Launch, ready: (info: Ready) => void) {
   const abort = new AbortController();
   const requestStop = () => abort.abort('stop');
   const fail = (reason: string) => abort.abort(new Error(reason));
-  const startup = setTimeout(() => fail('Startup timed out.'), options.startupMs ?? 120000);
+  // The website compiles for its first request, which takes minutes on a slow computer.
+  const startup = setTimeout(() => fail('Startup timed out.'), options.startupMs ?? 300000);
   let database: Awaited<ReturnType<typeof openInstance>> | undefined;
-  let phase = 'PostgreSQL';
+  let phase = 'Runtime build';
+  // `launcher/child.ts`, from the build of the Runtime.
+  let entry: string;
   process.on('SIGINT', requestStop);
   process.on('SIGTERM', requestStop);
+  process.on('SIGHUP', requestStop);
   process.on('disconnect', requestStop);
 
   async function wait(test: () => boolean) {
@@ -177,15 +181,10 @@ export async function supervise(options: Launch, ready: (info: Ready) => void) {
     const child = fork(file, args, {
       cwd: webDirectory,
       detached: true,
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-      execArgv: !own
-        ? []
-        : [
-            '--import',
-            pathToFileURL(require.resolve('tsx')).href,
-            '--import',
-            pathToFileURL(join(project, 'eval/shared/node-conditions.mjs')).href,
-          ],
+      // Their logs, on stderr: the standard output of `serve` is its result.
+      stdio: ['ignore', 2, 2, 'ipc'],
+      // The bundle's errors then name the source file and line.
+      execArgv: own ? ['--enable-source-maps'] : [],
       env: { ...env, OPENMAIC_ENTRY: file, NODE_OPTIONS: '--import=' + preload },
     });
     children.push(child);
@@ -204,6 +203,9 @@ export async function supervise(options: Launch, ready: (info: Ready) => void) {
   }
 
   try {
+    entry = join(await currentBundle(), 'managed.mjs');
+    abort.signal.throwIfAborted();
+    phase = 'PostgreSQL';
     database = await openInstance(options, options.mode, async () => {
       options.beforeStart?.();
       await quiescent(dir, Math.min(timeout, 5000));
@@ -216,7 +218,6 @@ export async function supervise(options: Launch, ready: (info: Ready) => void) {
       HOME: home,
       TMPDIR: process.env.TMPDIR,
       NODE_ENV: production ? 'production' : 'development',
-      TSX_TSCONFIG_PATH: join(project, 'tsconfig.json'),
       OPENMAIC_PROCESS_DIR: dir,
       DATABASE_URL: database.databaseUrl,
     };
@@ -323,9 +324,8 @@ export async function supervise(options: Launch, ready: (info: Ready) => void) {
   } catch (e) {
     if (abort.signal.reason !== 'stop') {
       const reason = abort.signal.reason ?? e;
-      throw new Error(
-        `Local ${phase}: ${reason instanceof Error ? reason.message : 'startup failed'}. Check ${home} and restore a cold backup into a new directory if needed.`,
-      );
+      const message = reason instanceof Error ? reason.message : 'Startup failed.';
+      throw new Error(database ? `Local ${phase}: ${message}` : message);
     }
   } finally {
     clearTimeout(startup);
@@ -346,6 +346,7 @@ export async function supervise(options: Launch, ready: (info: Ready) => void) {
     } finally {
       process.off('SIGINT', requestStop);
       process.off('SIGTERM', requestStop);
+      process.off('SIGHUP', requestStop);
       process.off('disconnect', requestStop);
     }
   }

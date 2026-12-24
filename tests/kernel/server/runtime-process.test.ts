@@ -19,6 +19,7 @@ const SERVICE_KEY = 'k'.repeat(48);
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'openmaic-runtime-smoke-'));
 const children = new Set<ChildProcess>();
+const itOnPosix = it.skipIf(process.platform === 'win32');
 
 interface Started {
   child: ChildProcess;
@@ -26,25 +27,26 @@ interface Started {
   exited: Promise<number | null>;
 }
 
-function startRuntime(name: string, env: Record<string, string>): Started {
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', '--import', './eval/shared/node-conditions.mjs', 'runtime/main.ts'],
-    {
-      cwd: process.cwd(),
-      // As `pnpm runtime` starts it: no NODE_ENV.
-      env: {
-        PATH: process.env.PATH ?? '',
-        HOME: process.env.HOME ?? directory,
-        // Unreachable: the workers log and retry; nothing here needs it.
-        DATABASE_URL: 'postgres://openmaic:unused@127.0.0.1:9/openmaic',
-        OPENMAIC_SECRET_KEY: Buffer.alloc(32, 7).toString('base64'),
-        OPENMAIC_RUNTIME_CONNECTION_FILE: path.join(directory, name, 'connection.json'),
-        ...env,
-      } as Record<string, string> as NodeJS.ProcessEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
+function startRuntime(
+  name: string,
+  env: Record<string, string>,
+  wrap = (command: string[]) => command,
+): Started {
+  const [file, ...args] = wrap([process.execPath, '--enable-source-maps', 'runtime/run.mjs']);
+  const child = spawn(file!, args, {
+    cwd: process.cwd(),
+    // As `pnpm runtime` starts it: no NODE_ENV.
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: process.env.HOME ?? directory,
+      // Unreachable: the workers log and retry; nothing here needs it.
+      DATABASE_URL: 'postgres://openmaic:unused@127.0.0.1:9/openmaic',
+      OPENMAIC_SECRET_KEY: Buffer.alloc(32, 7).toString('base64'),
+      OPENMAIC_RUNTIME_CONNECTION_FILE: path.join(directory, name, 'connection.json'),
+      ...env,
+    } as Record<string, string> as NodeJS.ProcessEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   children.add(child);
   let output = '';
   child.stdout!.on('data', (chunk) => (output += chunk));
@@ -124,11 +126,17 @@ describe('the runtime process on loopback', () => {
     }
   });
 
-  it('stops on SIGTERM and removes its connection file', async () => {
-    started.child.kill('SIGTERM');
-    await started.exited;
-    expect(fs.existsSync(path.join(directory, 'loopback', 'connection.json'))).toBe(false);
-  }, 60_000);
+  // Windows has no SIGTERM: `kill` ends the process at once. scripts/smoke-test-windows-serve.ps1
+  // checks the shutdown there.
+  itOnPosix(
+    'stops on SIGTERM and removes its connection file',
+    async () => {
+      started.child.kill('SIGTERM');
+      await started.exited;
+      expect(fs.existsSync(path.join(directory, 'loopback', 'connection.json'))).toBe(false);
+    },
+    60_000,
+  );
 });
 
 describe('the runtime process on every interface', () => {
@@ -169,5 +177,49 @@ describe('the runtime process on every interface', () => {
       await started.exited;
     },
     BOOT_TIMEOUT_MS + 30_000,
+  );
+});
+
+// Windows reports a closed console window as SIGHUP too, but `kill` cannot send it there.
+describe.skipIf(process.platform === 'win32')('the runtime process in a closed terminal', () => {
+  it(
+    'shuts down on SIGHUP, also when it arrives twice',
+    async () => {
+      const started = startRuntime('hangup', {});
+      await connectionOf('hangup', started);
+      started.child.kill('SIGHUP');
+      started.child.kill('SIGHUP');
+      expect(await started.exited).toBe(143);
+      expect(fs.existsSync(path.join(directory, 'hangup', 'connection.json'))).toBe(false);
+    },
+    BOOT_TIMEOUT_MS + 30_000,
+  );
+
+  it(
+    'finishes its shutdown when what it logs has nowhere to go',
+    async () => {
+      // `script` runs a command in a terminal of its own, which ends with it. The
+      // shell stays to write down how the runtime ended.
+      const code = path.join(directory, 'exit-code');
+      const shell = ['sh', '-c', `trap '' HUP; "$0" "$@"; echo $? > '${code}'`];
+      const quoted = (args: string[]) =>
+        args.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+      const started = startRuntime('terminal', {}, (command) =>
+        process.platform === 'darwin'
+          ? ['script', '-q', '/dev/null', ...shell, ...command]
+          : ['script', '-q', '-c', quoted([...shell, ...command]), '/dev/null'],
+      );
+      const { pid } = await connectionOf('terminal', started);
+      started.child.kill('SIGKILL');
+      // macOS tells only the shell, which leads the session here.
+      process.kill(pid, 'SIGHUP');
+      await expect
+        .poll(() => fs.existsSync(code) && fs.readFileSync(code, 'utf8').trim(), {
+          timeout: 30_000,
+        })
+        .toBe('143');
+      expect(fs.existsSync(path.join(directory, 'terminal', 'connection.json'))).toBe(false);
+    },
+    BOOT_TIMEOUT_MS + 35_000,
   );
 });

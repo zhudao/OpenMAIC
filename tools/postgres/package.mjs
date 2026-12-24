@@ -1,21 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
-  copyFileSync,
-  lstatSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs';
+import { copyFileSync, lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { manifest, paths } from './targets.mjs';
 
-const platform = process.platform;
-const cpu = process.arch;
-const linux = platform === 'linux';
+const pkg = manifest(`${process.platform}-${process.arch}`);
 const source = 'postgresql-16.16';
-const name = `@openmaic/pg16-${platform}-${cpu}`;
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const read = (file) => readFileSync(join(source, file), 'utf8');
 const write = (file, value) => writeFileSync(join('package', file), value);
@@ -46,7 +37,7 @@ for (const dir of [
   'bin/pg_ctl',
 ]) {
   const root = `src/${dir}`;
-  for (const path of readdirSync(join(source, root), { recursive: true }).sort()) {
+  for (const path of paths(join(source, root))) {
     if (!/\.[ch]$/.test(path) || path.startsWith('regex/')) continue;
     const file = `${root}/${path}`;
     // Generated header links can point inside the Linux builder. Scan their originals.
@@ -87,24 +78,15 @@ const tz = read('src/timezone/data/tzdata.zi').split('\n');
 notice('IANA time zone data', tz.slice(0, 3).join('\n'));
 write('LICENSE', read('COPYRIGHT'));
 write('THIRD_PARTY_NOTICES.txt', sections.join('\n'));
-json('package.json', {
-  name,
-  version: '16.16.0',
-  private: true,
-  description: 'Unpublished PostgreSQL 16.16 CI build for OpenMAIC',
-  license: 'PostgreSQL',
-  os: [platform],
-  cpu: [cpu],
-  ...(linux && { libc: ['glibc'] }),
-});
+json('package.json', pkg);
+write('README.md', readFileSync(join(import.meta.dirname, 'PACKAGE.md')));
 
 const sha = hash(readFileSync(source + '.tar.bz2'));
-const patch = readFileSync(join(import.meta.dirname, 'remove-euc-tw-big5.patch'), 'utf8');
 json('sbom.cdx.json', {
   bomFormat: 'CycloneDX',
   specVersion: '1.6',
   version: 1,
-  metadata: { component: { type: 'application', name, version: '16.16.0' } },
+  metadata: { component: { type: 'application', name: pkg.name, version: pkg.version } },
   components: [
     {
       type: 'application',
@@ -119,10 +101,7 @@ json('sbom.cdx.json', {
         },
       ],
       pedigree: {
-        patches: [
-          { type: 'unofficial', diff: { text: { contentType: 'text/x-diff', content: patch } } },
-        ],
-        notes: `Built from the archive above with one source patch, SHA-256 ${hash(patch)}`,
+        notes: 'Unmodified source. The euc_tw_and_big5 conversion module is not included.',
       },
     },
     { type: 'library', name: 'Snowball', version: '2.2.0' },
@@ -136,11 +115,20 @@ json('sbom.cdx.json', {
     { type: 'data', name: 'IANA tzdata', version: tz[0].split(' ')[2] },
     { type: 'library', name: 'PostgreSQL regex (Henry Spencer)' },
     { type: 'library', name: 'Bison parser skeleton', version: '3.8.2' },
+    ...(process.platform === 'win32'
+      ? [
+          {
+            type: 'library',
+            name: 'Microsoft Visual C++ runtime, statically linked',
+            version: readFileSync('msvc-version', 'utf8'),
+          },
+        ]
+      : []),
   ],
 });
 
 const rows = [];
-for (const path of readdirSync('package', { recursive: true }).sort()) {
+for (const path of paths('package')) {
   const file = join('package', path);
   const stat = lstatSync(file);
   if (stat.isDirectory() || path === 'SHA256SUMS') continue;
@@ -156,4 +144,4 @@ write('SHA256SUMS', rows.join(''));
 execFileSync('tar', ['-czf', 'postgres.tgz', 'package'], {
   env: { ...process.env, COPYFILE_DISABLE: '1' },
 });
-console.log(name, rows.length, 'files plus manifest');
+console.log(pkg.name, rows.length, 'files plus manifest');

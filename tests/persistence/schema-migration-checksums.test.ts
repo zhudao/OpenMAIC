@@ -117,6 +117,13 @@ const SHIPPED: readonly (readonly [
     'ee75e9d5cd1e893975386a6ee4cfbcac47db7a92f9a68765ca3391d28b7001d8',
   ],
   [
+    'owner-material',
+    6,
+    'revision',
+    true,
+    '527518fcf52b08ca2991cc9e4cb0b9c9469505f8ccbab75b299881c57170c870',
+  ],
+  [
     'asset',
     1,
     'baseline',
@@ -241,6 +248,13 @@ const SHIPPED: readonly (readonly [
     'baseline',
     true,
     'e87e9c486b8e04219b72670649dcb77deb8aa3b1f356b2c43737edf186836227',
+  ],
+  [
+    'session-turn-attributes',
+    1,
+    'baseline',
+    true,
+    '25f55e7036c5a7ef7a6c21d19d1bf9ddb54a9584d51a42adf2dbf0e90266ae06',
   ],
   [
     'user-skill',

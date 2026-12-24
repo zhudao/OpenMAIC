@@ -7,7 +7,9 @@ for the plan.
 
 ```
 runtime/
-├── main.ts          `pnpm runtime`: the process entry
+├── main.ts          The process entry
+├── run.mjs          `pnpm runtime`: starts the build of it
+├── bundle.mjs       Which build that is; builds again when the sources changed
 ├── start.ts         startRuntime({ identity, admission, models, events }): workers + HTTP + connection file
 ├── embedded.ts      Transitional: the same HTTP entry inside the web server's process
 ├── extensions.ts    The extension point types and their open-source defaults
@@ -22,7 +24,7 @@ runtime/
 │   ├── local-owner.ts  Who the local token acts as
 │   ├── config.ts    Listen address, port, connection file
 │   └── connection-file.ts
-├── handlers/        One module per resource (capabilities, generations, courses, folders, notifications)
+├── handlers/        One module per resource (capabilities, generations, courses, folders, sessions, notifications)
 └── contract/        The public contract: TypeBox schemas → OpenAPI + TypeScript SDK
     ├── schema/      One module per area
     ├── routes.ts    Every operation: method, path, parameters, body, answer
@@ -67,7 +69,8 @@ What the forwarder does:
   `authorizeStart` hook reads, except `authorization`, `proxy-authorization`,
   `x-openmaic-principal`, `x-openmaic-key-scope`, hop-by-hop headers and what
   describes the browser's own connection (`host`, `content-length`,
-  `content-encoding`, `accept-encoding`, `expect`).
+  `content-encoding`, `accept-encoding`, `expect`). For a message to the agent
+  it passes the same without `cookie`, for `authorizeSessionTurn`.
 - It answers `503 RUNTIME_UNAVAILABLE` with `Retry-After` while the Runtime
   cannot be reached or refuses the key, and works again as soon as it is back.
 - Streams are passed on as they arrive, and closing the page closes the stream
@@ -94,6 +97,33 @@ generation instead. Whatever the stream says, each of them also reads at least
 every 30 seconds, which is all that is left while the stream is refused or the
 Runtime is away. The pages no longer call `/api/stages/{id}/manifest`,
 `/freshness` and `/scenes`, which stay for the same reason as above.
+
+## The build
+
+`pnpm runtime` and `pnpm openmaic serve` run a bundle, `dist/runtime/`, not the
+sources: loading some 3000 modules one by one took 5 to 45 seconds.
+`scripts/build-runtime.mjs` (`pnpm build:runtime`, also part of `pnpm build`)
+writes it with esbuild.
+
+- **After a change** the next start builds again first, so there is no command to
+  remember: restart it. It compares the time and size of every file of this
+  repository the build read, and the content where those differ, together with
+  `package.json`, the lock file and the installed packages. As before, a change in
+  `packages/*/src` counts once that package is built.
+- **Without esbuild or the sources** (an image, an installation of the production
+  dependencies) it runs the build there is, and names the command when there is
+  none.
+- **Each build is a directory of its own**, named in `current.json` once it is
+  whole. A later build removes the ones no process uses.
+- **Not in the bundle**: the packages in `EXTERNAL_PACKAGES`, loaded from
+  `node_modules`, and what is read from the project directory (`skills/`,
+  `lib/prompts/`, the document parser, `openmaic.yml`).
+- **Worker threads** are built beside it. Start one as
+  `new Worker(join(process.cwd(), 'lib/….mjs'), …)`, which this build and Next's
+  both recognize; any other form fails the build.
+- **A host** that starts the Runtime from an entry of its own builds that:
+  `node scripts/build-runtime.mjs host/main.ts`. `pnpm runtime` then starts it, and
+  builds it again when it changed.
 
 ## Running and connecting
 
@@ -147,7 +177,8 @@ The generation run hooks (`lib/server/generation-run-hooks`) keep working:
 `authorizeStart` is asked for a start through the kernel too, with the origin
 `generation-runs`. Its `request` carries the caller's headers without
 `authorization` and `x-openmaic-principal`: the transport removes the
-runtime's own credentials before any handler sees the headers. The hooks are
+runtime's own credentials before any handler sees the headers.
+`authorizeSessionTurn` is asked before each message to the agent. The hooks are
 registered in the process that is the Runtime: the web server by default,
 `pnpm runtime` in external mode.
 
@@ -160,17 +191,17 @@ defines but no handler serves yet answer `501 NOT_IMPLEMENTED`, and
 
 ## The contract
 
-Each business area is a resource: `generations`, `courses`, `folders`. They
-follow the same pattern:
+Each business area is a resource: `generations`, `courses`, `folders`,
+`sessions`. They follow the same pattern:
 
 | Operation | Shape |
 | --- | --- |
 | `GET /v1/capabilities` | Contract and runtime versions, enabled features, the caller's principal |
 | Commands | One `POST` per action, each with its own body schema. Every command takes an `Idempotency-Key` header: a key is accepted once, and repeating it answers the original receipt with `duplicate: true`. All commands answer the same `CommandReceipt` (`idempotencyKey`, `duplicate`, `resource`, `seq`, `state`) |
-| `GET /v1/{resource}` | A list: the active generations and the limits on them, the courses in pages, all folders |
+| `GET /v1/{resource}` | A list: the active generations and the limits on them, the courses and the conversations in pages, all folders |
 | `GET /v1/{resource}/{id}/snapshot` | The current state, with its sequence number. A folder has none: the list holds all there is |
-| `GET /v1/{resource}/{id}/events?afterSeq=N` | Only for a resource whose changes are events of their own (`generations`). Server-sent events after `N`, a `caught_up` frame, then live events. A cursor behind compacted events gets a `resync` frame |
-| `GET /v1/notifications?afterSeq=N` | One stream per client. It says only which resource changed (`type` + `id`) and its latest `seq`: generations, courses and folders. With `tail=true` instead of a cursor it skips the backlog |
+| `GET /v1/{resource}/{id}/events?afterSeq=N` | Only for a resource whose changes are events of their own (`generations`, `sessions`). Server-sent events after `N`, a `caught_up` frame, then live events. A cursor behind compacted events gets a `resync` frame |
+| `GET /v1/notifications?afterSeq=N` | One stream per client. It says only which resource changed (`type` + `id`) and its latest `seq`: generations, courses, folders and conversations. With `tail=true` instead of a cursor it skips the backlog |
 
 Errors are `{ "error": { "code", "message" } }` with a stable `code`.
 
@@ -183,8 +214,8 @@ into an account. Used for another resource, action or content it answers
 is recorded in the transaction that applies the command: in `runtime_commands`,
 which every resource shares, or for generations in `generation_run_commands`.
 
-**Bodies.** At most 1 MiB for a command on a generation and 64 KiB for every
-other one; the limit applies while the body is read (`413`). A body that is not JSON or does
+**Bodies.** At most 1 MiB for a command on a generation and for a message, 64 KiB
+for every other one; the limit applies while the body is read (`413`). A body that is not JSON or does
 not match the schema answers `400` and says where, not what it held.
 
 **Streams.** `Last-Event-ID` (a reconnecting `EventSource`) wins over
@@ -192,7 +223,8 @@ not match the schema answers `400` and says where, not what it held.
 frame is read from the database only when the client took the ones before. An
 owner may hold as many streams as `OPENMAIC_GENERATION_RUN_STREAMS_PER_OWNER`
 allows per process; one more answers `429 TOO_MANY_STREAMS` with
-`Retry-After`. A comment every 25 seconds keeps an idle stream open. When the
+`Retry-After`. A comment every 25 seconds keeps an idle stream open, and one follows a
+backlog, whose end WebKit would otherwise hold back until then. When the
 runtime stops, it ends the open streams at once, and a client goes on from its
 last `seq` when the runtime is back. Other open requests get up to 10 seconds.
 
@@ -219,7 +251,8 @@ other: the resource is named, and is gone when the client reads it. Courses the
 host adds to a library are not the owner's and are never named.
 
 Every write of an owner (`OwnerTransaction`) and every claim wakes the owner's
-streams when it commits; a poll every 5 seconds covers what wakes none. A stream
+streams when it commits, and so does a run that changes a conversation's summary;
+a poll every 5 seconds covers what wakes none. A stream
 reads at most four times a second, so an agent that writes page after page
 costs no more than that.
 
@@ -227,7 +260,7 @@ costs no more than that.
 (`400`), and a repeated one is refused. One the operation does not have is
 ignored.
 
-**Refusals of an owner.** Every course and folder command answers
+**Refusals of an owner.** Every course, folder and conversation command answers
 `403 OWNER_RETIRED` for an anonymous owner that was claimed into an account, with
 the `Set-Cookie` that drops that identity, and `503 OWNER_BUSY` with
 `Retry-After` while a claim, or another change of the same rows, runs.
@@ -299,6 +332,42 @@ commands.
   one page of that size, or a course in an older format, which is migrated whole.
 - **Ids** have no length limit: an imported or browser-created course may have
   any.
+
+### Conversations in the contract
+
+The `sessions` resource is the workbench's conversations with the agent
+(`lib/server/sessions/**`). It is served, and listed among the features, only
+where `OPENMAIC_AGENT_RUNTIME_ENABLED` is on; elsewhere its operations answer
+`501`. The conversations of project-based learning share the tables but are not
+part of it: they answer `404`, like a missing one, and are never listed or named.
+
+- **The log is the conversation.** Messages, tool calls and questions are events.
+  The list and the snapshot hold only the state. Through this contract the first
+  message is always an event too; a conversation started with text alone in the
+  web app has it in the `prompt` of its `session_start`.
+- **`seq`.** All of them are positions in the log. The snapshot's is its end. A
+  list entry's and a notification's is the last `session_updated` event, written
+  in the transaction that changed the status, the title, the open question, a
+  requested stop or the deletion. So a long reply is announced when it starts and
+  when it ends. A conversation that has not changed since those events are
+  written has 0. The receipt of a message or an answer has the `seq`
+  of its `user_message`; every other receipt has the end of the log.
+- **Events** are those of the stored log, which only the types named in
+  `SessionEvent` promise to keep. `workerId` and `pid` are left out. A backlog
+  holds only some of the `message_update` events, each of which repeats the
+  message so far.
+- **A stream ends** when the owner no longer has the conversation: a deletion
+  ends it after the event that says so, a claim of the owner without one. The
+  client's next request answers `404`.
+- **The workbench** reads the snapshot for the state, and the log from the start
+  for the transcript (`lib/workbench/session-events.ts`). When its stream drops
+  it goes on from the last event it had. `/api/agent/sessions/{id}/events` stays
+  for pages that were open during an upgrade.
+- **Checks before the transaction.** The models, the skill and the course are
+  looked up before it, and their refusal is thrown in it, after the key: a
+  repeated key answers its receipt whatever they say by then. Courses follow
+  `lib/server/courses/access.ts`. The host is asked last
+  (`authorizeSessionTurn`), and not at all for a key that was accepted.
 
 ### Generation runs in the contract
 

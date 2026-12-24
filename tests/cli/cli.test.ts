@@ -258,6 +258,21 @@ describe('one command, one key', () => {
 });
 
 describe('following', () => {
+  it('stops, and says why, once its identity was merged into an account', async () => {
+    const { origin, requests } = await fakeRuntime({
+      [`/v1/generations/${ID}/snapshot`]: (_req, res) => json(res, 200, snapshot({})),
+      [`/v1/generations/${ID}/events`]: (_req, res) =>
+        json(res, 403, { error: { code: 'OWNER_RETIRED', message: 'merged' } }),
+    });
+    connect(origin);
+    const { code, stderr } = await openmaic('runs', 'follow', ID);
+    expect(code).toBe(EXIT.refused);
+    expect(stderr).toMatch(
+      /merged into an account.*\(OWNER_RETIRED\)\n.*signed in to that account/,
+    );
+    expect(requests.filter(({ path }) => path.includes('/events'))).toHaveLength(1);
+  });
+
   const events = `/v1/generations/${ID}/events`;
   const current = `/v1/generations/${ID}/snapshot`;
 
@@ -337,7 +352,7 @@ describe('following', () => {
     });
     connect(origin);
     const { code, stderr } = await openmaic('runs', 'follow', ID);
-    expect(code).toBe(EXIT.generationFailed);
+    expect(code).toBe(EXIT.unfinished);
     expect(stderr.match(/openmaic runs confirm/g)).toHaveLength(1);
     expect(stderr).toContain(`openmaic runs confirm ${ID} --revision 4`);
   });
@@ -371,7 +386,7 @@ describe('following', () => {
     });
     connect(origin);
     const { code, stdout, stderr } = await openmaic('runs', 'follow', ID);
-    expect(code).toBe(EXIT.generationFailed);
+    expect(code).toBe(EXIT.unfinished);
     expect(stdout.trim().split('\n')).toHaveLength(4);
     expect(stderr).toContain('No credit');
     expect(stderr).toContain(`openmaic runs retry ${ID}`);

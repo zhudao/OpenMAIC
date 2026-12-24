@@ -21,6 +21,11 @@ import {
 } from './_composer-driver';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  dropStagedAgentFix,
+  peekStagedAgentFix,
+  stageAgentFixForWorkspace,
+} from '@/lib/workbench/agent-fix-handoff';
 
 interface MockSessionRow {
   readonly id: string;
@@ -43,7 +48,7 @@ const mocks = vi.hoisted(() => ({
   requestFullFetch: vi.fn(),
   updateSessions: vi.fn(),
   updateSessionTitle: vi.fn(),
-  renameWorkbenchSession: vi.fn(),
+  renameSession: vi.fn(),
   toastError: vi.fn(),
   classroomMounts: 0,
   classroomProps: null as Record<string, unknown> | null,
@@ -58,7 +63,6 @@ const mocks = vi.hoisted(() => ({
   },
   ownerClient: null as null | {
     emitSessionStatus: (sessionId: string) => void;
-    emitSessionTitle: (sessionId: string, title: string | null) => void;
     reconcileSessions: (rows: readonly MockSessionRow[]) => void;
   },
   unconfirmedSessionTitles: new Map<string, string | null>(),
@@ -71,6 +75,7 @@ const mocks = vi.hoisted(() => ({
   coursesPageProps: null as Record<string, unknown> | null,
   homeProps: null as Record<string, unknown> | null,
   libraryProps: null as Record<string, unknown> | null,
+  stageStore: { isOwner: true, courseGenerating: false } as Record<string, unknown>,
   store: {
     playbackOn: false,
     sessionId: null as string | null,
@@ -98,6 +103,7 @@ const mocks = vi.hoisted(() => ({
     sessionPrompt: null as string | null,
   },
   setSessionTitle: vi.fn(),
+  settlePendingStageSave: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock('@/lib/generation-run-client/use-owner-runs', () => ({
@@ -129,12 +135,19 @@ vi.mock('@/lib/workbench/session-store', async (importOriginal) => {
       (selector: (value: Record<string, unknown>) => unknown) => selector(state()),
       { getState: state },
     ),
-    renameWorkbenchSession: mocks.renameWorkbenchSession,
+  };
+});
+vi.mock('@/lib/workbench/session-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/workbench/session-client')>();
+  return {
+    ...actual,
+    workbenchSessions: { ...actual.workbenchSessions, renameSession: mocks.renameSession },
   };
 });
 vi.mock('@/lib/store/stage', () => ({
   useStageStore: (selector: (state: Record<string, unknown>) => unknown) =>
-    selector({ isOwner: true }),
+    selector(mocks.stageStore),
+  settlePendingStageSave: mocks.settlePendingStageSave,
 }));
 vi.mock('@/lib/workbench/use-workbench-session', () => ({
   useStageFreshnessSync: vi.fn(),
@@ -160,7 +173,6 @@ vi.mock('@/lib/workbench/owner-session-client', () => ({
     constructor(
       private readonly options: {
         onSessions: (rows: readonly MockSessionRow[], source?: 'incremental' | 'snapshot') => void;
-        onSessionTitle?: (sessionId: string, title: string | null) => void;
         onState: (state: 'loading' | 'ready' | 'error') => void;
       },
     ) {}
@@ -198,14 +210,6 @@ vi.mock('@/lib/workbench/owner-session-client', () => ({
     emitSessionStatus(sessionId: string) {
       this.sessions = this.sessions.map((session) =>
         session.id === sessionId ? { ...session, status: 'succeeded' as const } : session,
-      );
-      this.options.onSessions(this.sessions);
-    }
-    emitSessionTitle(sessionId: string, title: string | null) {
-      if (this.titleMutations.has(sessionId)) return;
-      this.options.onSessionTitle?.(sessionId, title);
-      this.sessions = this.sessions.map((session) =>
-        session.id === sessionId ? { ...session, title } : session,
       );
       this.options.onSessions(this.sessions);
     }
@@ -281,6 +285,7 @@ import {
 } from '@/lib/workbench/shell-extensions';
 import { WorkspaceShell } from '@/components/workbench/workspace/WorkspaceShell';
 import { COURSE_TABS_STORAGE_KEY } from '@/lib/workbench/workspace-course-tabs';
+import { runtimeRefusal, sessionReceipt } from '../helpers/session-command-answers';
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -346,12 +351,13 @@ beforeEach(() => {
   mocks.store.stageLinkStageIds = [];
   mocks.store.replayedStageLinkCount = 0;
   mocks.store.touchedStageIds = [];
+  mocks.stageStore = { isOwner: true, courseGenerating: false };
   mocks.routerPush.mockClear();
   mocks.routerReplace.mockClear();
   mocks.requestFullFetch.mockClear();
   mocks.updateSessions.mockClear();
   mocks.updateSessionTitle.mockClear();
-  mocks.renameWorkbenchSession.mockReset();
+  mocks.renameSession.mockReset();
   mocks.toastError.mockReset();
   mocks.setSessionTitle.mockReset();
   mocks.setSessionTitle.mockImplementation((title: string | null) => {
@@ -361,8 +367,9 @@ beforeEach(() => {
   mocks.startFirstMessage.mockResolvedValue({
     sessionId: 'session-new',
     elementRefsAccepted: true,
-    courseRefsAccepted: true,
   });
+  mocks.settlePendingStageSave.mockReset();
+  mocks.settlePendingStageSave.mockResolvedValue(undefined);
   vi.stubGlobal(
     'fetch',
     vi.fn(async () => ({ ok: true, json: async () => [] })),
@@ -603,12 +610,7 @@ describe('a home conversation created while the knowledge base was opened', () =
       container!.querySelector<HTMLButtonElement>('[data-testid="pro-launch-start"]')!.click(),
     );
     expect(fetchCalls.filter((call) => call.method === 'POST')).toHaveLength(1);
-    return () =>
-      act(async () =>
-        created.resolve(
-          Response.json({ id: 'session-created', stageId: 'stage-created', status: 'queued' }),
-        ),
-      );
+    return () => act(async () => created.resolve(sessionReceipt('session-created')));
   }
 
   it('opens the conversation when the composer is still there', async () => {
@@ -670,14 +672,14 @@ describe('Escapes on the knowledge base page', () => {
   });
 
   it('stop the run on screen, as before', async () => {
-    serve(async () => new Response(null, { status: 202 }));
+    serve(async () => sessionReceipt('ses-live'));
     await render();
     await doubleEscape();
-    expect(cancels()).toEqual([{ url: '/api/agent/sessions/ses-live/cancel', method: 'POST' }]);
+    expect(cancels()).toEqual([{ url: '/api/v1/sessions/ses-live/cancel', method: 'POST' }]);
   });
 
   it('never stop the run the page covers', async () => {
-    serve(async () => new Response(null, { status: 202 }));
+    serve(async () => sessionReceipt('ses-live'));
     await render();
     await openLibrary();
     await doubleEscape();
@@ -686,11 +688,10 @@ describe('Escapes on the knowledge base page', () => {
 });
 
 describe('a draft message still on its way when the next hand-over arrives', () => {
-  type Started = { sessionId: string; elementRefsAccepted: boolean; courseRefsAccepted: boolean };
+  type Started = { sessionId: string; elementRefsAccepted: boolean };
   const started = (sessionId: string): Started => ({
     sessionId,
     elementRefsAccepted: true,
-    courseRefsAccepted: true,
   });
   const textarea = () => container!.querySelector<HTMLElement>(COMPOSER_INPUT)!;
   const sendButton = () =>
@@ -817,11 +818,7 @@ describe('a draft message still on its way when the next hand-over arrives', () 
     mocks.routerPush.mockClear();
     mocks.routerReplace.mockClear();
 
-    await act(async () =>
-      created.resolve(
-        Response.json({ id: 'session-A', stageId: 'stage-created', status: 'queued' }),
-      ),
-    );
+    await act(async () => created.resolve(sessionReceipt('session-A')));
     expect([...mocks.routerPush.mock.calls, ...mocks.routerReplace.mock.calls]).toEqual([]);
     expect(container!.textContent).toContain('B.pdf');
     expect(composerText(textarea())).toBe('');
@@ -829,7 +826,7 @@ describe('a draft message still on its way when the next hand-over arrives', () 
 });
 
 describe('a request still on its way when the teacher switches conversation', () => {
-  type Started = { sessionId: string; elementRefsAccepted: boolean; courseRefsAccepted: boolean };
+  type Started = { sessionId: string; elementRefsAccepted: boolean };
   type StartInput = {
     text: string;
     materials: { materialId: string }[];
@@ -838,7 +835,6 @@ describe('a request still on its way when the teacher switches conversation', ()
   const started = (sessionId: string): Started => ({
     sessionId,
     elementRefsAccepted: true,
-    courseRefsAccepted: true,
   });
   const textarea = () => container!.querySelector<HTMLElement>(COMPOSER_INPUT)!;
   const sendButton = () =>
@@ -876,8 +872,7 @@ describe('a request still on its way when the teacher switches conversation', ()
     await followPanes();
     expect(mocks.store.sessionId).toBe('session-B');
   };
-  const sentToB = () =>
-    fetchCalls.filter((call) => call.url === '/api/agent/sessions/session-B/messages');
+  const sentToB = () => fetchCalls.filter((call) => call.url === '/api/v1/sessions/session-B/send');
 
   let uploads: Map<string, ReturnType<typeof deferred<Response>>>;
   let messageBodies: { url: string; body: { text?: string; materialIds?: string[] } }[];
@@ -909,13 +904,13 @@ describe('a request still on its way when the teacher switches conversation', ()
         cancelAnswers.push(answer);
         return answer.promise;
       }
-      if (url.endsWith('/messages')) {
+      if (url.endsWith('/send')) {
         messageBodies.push({ url, body: JSON.parse(String(init?.body)) });
         const answer = deferred<Response>();
         messageAnswers.push(answer);
         return answer.promise;
       }
-      return new Response(null, { status: 202 });
+      return sessionReceipt('session-S');
     });
     // The library B's document is picked from.
     const served = globalThis.fetch;
@@ -1012,23 +1007,6 @@ describe('a request still on its way when the teacher switches conversation', ()
     await sendInB();
   });
 
-  it('the same once the session exists and only the first message is still on its way', async () => {
-    const sendingA = deferred<Started>();
-    await sendAboutA((input) => {
-      input.onCreated?.('session-A');
-      return sendingA.promise;
-    });
-    await openB();
-    await draftInB();
-
-    await act(async () => sendingA.resolve(started('session-A')));
-    await followPanes();
-    expect(attachedTo('session-A')).toBe(false);
-    expect(composerText(textarea())).toBe(B_DRAFT);
-    expect(container!.textContent).toContain('b-notes.pdf');
-    await sendInB();
-  });
-
   it('a late failure is reported but never refills B', async () => {
     const sendingA = deferred<Started>();
     await sendAboutA(() => sendingA.promise);
@@ -1072,17 +1050,15 @@ describe('a request still on its way when the teacher switches conversation', ()
     await render();
     await type(textarea(), 'About S');
     await send();
-    expect(messageBodies.map((call) => call.url)).toEqual([
-      '/api/agent/sessions/session-S/messages',
-    ]);
+    expect(messageBodies.map((call) => call.url)).toEqual(['/api/v1/sessions/session-S/send']);
     await openB();
     expect(stopButton()).toBeNull();
     await type(textarea(), 'Typing in B');
 
     await act(async () =>
-      messageAnswers[0].resolve(Response.json({ error: 'send S failed' }, { status: 500 })),
+      messageAnswers[0].resolve(runtimeRefusal(500, 'INTERNAL', 'send S failed')),
     );
-    expect(mocks.toastError).toHaveBeenCalledWith('send S failed');
+    expect(mocks.toastError).toHaveBeenCalledWith('workbench.chat.sendFailed');
     expect(composerText(textarea())).toBe('Typing in B');
   });
 
@@ -1092,9 +1068,7 @@ describe('a request still on its way when the teacher switches conversation', ()
     await render();
     await type(textarea(), 'About S');
     await send();
-    expect(messageBodies.map((call) => call.url)).toEqual([
-      '/api/agent/sessions/session-S/messages',
-    ]);
+    expect(messageBodies.map((call) => call.url)).toEqual(['/api/v1/sessions/session-S/send']);
     // The pane moves to B at once; the store still holds S.
     mocks.attach.mockImplementation(() => {});
     await act(async () => (mocks.railProps!.onOpenSession as (id: string) => void)('session-B'));
@@ -1102,9 +1076,9 @@ describe('a request still on its way when the teacher switches conversation', ()
     expect(stopButton()).toBeNull();
 
     await act(async () =>
-      messageAnswers[0].resolve(Response.json({ error: 'send S failed' }, { status: 500 })),
+      messageAnswers[0].resolve(runtimeRefusal(500, 'INTERNAL', 'send S failed')),
     );
-    expect(mocks.toastError).toHaveBeenCalledWith('send S failed');
+    expect(mocks.toastError).toHaveBeenCalledWith('workbench.chat.sendFailed');
     expect(composerText(textarea())).toBe('');
 
     // Now the store attaches B: still nothing of S's in its composer.
@@ -1132,9 +1106,7 @@ describe('a request still on its way when the teacher switches conversation', ()
         new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
       );
     });
-    expect(messageBodies.map((call) => call.url)).toEqual([
-      '/api/agent/sessions/session-S/messages',
-    ]);
+    expect(messageBodies.map((call) => call.url)).toEqual(['/api/v1/sessions/session-S/send']);
     expect(composerText(textarea())).toBe('For B');
 
     // B attaches: the same draft now goes to B.
@@ -1143,8 +1115,8 @@ describe('a request still on its way when the teacher switches conversation', ()
     expect(sendButton()!.disabled).toBe(false);
     await send();
     expect(messageBodies.map((call) => call.url)).toEqual([
-      '/api/agent/sessions/session-S/messages',
-      '/api/agent/sessions/session-B/messages',
+      '/api/v1/sessions/session-S/send',
+      '/api/v1/sessions/session-B/send',
     ]);
     expect(messageBodies.at(-1)!.body.text).toBe('For B');
   });
@@ -1280,16 +1252,14 @@ describe('a request still on its way when the teacher switches conversation', ()
     await act(async () =>
       container!.querySelector<HTMLButtonElement>('[data-testid="workbench-stop"]')!.click(),
     );
-    expect(fetchCalls.some((call) => call.url === '/api/agent/sessions/session-S/cancel')).toBe(
-      true,
-    );
+    expect(fetchCalls.some((call) => call.url === '/api/v1/sessions/session-S/cancel')).toBe(true);
     expect(stopButton()!.hasAttribute('disabled')).toBe(true);
 
     // B is running too: its STOP is its own, pressable at once.
     await openB();
     expect(stopButton()!.hasAttribute('disabled')).toBe(false);
 
-    await act(async () => cancelAnswers[0].resolve(new Response(null, { status: 202 })));
+    await act(async () => cancelAnswers[0].resolve(sessionReceipt('session-S')));
     expect(stopButton()!.hasAttribute('disabled')).toBe(false);
     expect(stopButton()!.getAttribute('data-stopping')).toBeNull();
   });
@@ -1348,7 +1318,7 @@ describe('an empty conversation opened for a course', () => {
 
     expect(sentWith()).toMatchObject({
       text: '@stage-1 name make page 2 simpler',
-      stageId: 'stage-1',
+      courseId: 'stage-1',
       courseRefs: [expect.objectContaining({ stageId: 'stage-1' })],
     });
   });
@@ -1361,7 +1331,7 @@ describe('an empty conversation opened for a course', () => {
 
     const sent = sentWith();
     expect(sent.text).toBe('a lesson about tides');
-    expect(sent).not.toHaveProperty('stageId');
+    expect(sent).not.toHaveProperty('courseId');
     expect(sent.courseRefs).toEqual([]);
   });
 
@@ -1400,7 +1370,7 @@ describe('an empty conversation opened for a course', () => {
     );
     expect(composerText(textarea())).toBe('@stage-2 name compare');
     await send();
-    expect(sentWith()).toMatchObject({ stageId: 'stage-2' });
+    expect(sentWith()).toMatchObject({ courseId: 'stage-2' });
   });
 
   it('New chat names no course', async () => {
@@ -1416,7 +1386,6 @@ describe('an empty conversation opened for a course', () => {
         return {
           sessionId: 'session-new',
           elementRefsAccepted: true,
-          courseRefsAccepted: true,
         };
       },
     );
@@ -1433,5 +1402,184 @@ describe('an empty conversation opened for a course', () => {
 
     expect(textarea()).toBe(inputBefore);
     expect(document.activeElement?.closest(COMPOSER_INPUT)).toBe(inputBefore);
+  });
+});
+
+describe('fix with agent while the classroom is full screen', () => {
+  const chatPane = () => container!.querySelector('[data-testid="workspace-chat-pane"]');
+  const fixWithAgent = (prefill: string) =>
+    act(async () =>
+      (
+        mocks.classroomProps!.onAgentFix as (request: { courseId: string; prefill: string }) => void
+      )({ courseId: 'stage-1', prefill }),
+    );
+
+  beforeEach(() => {
+    serve();
+    mocks.store.playbackOn = true;
+    // The real store re-renders the shell; this one is read on its next render.
+    mocks.setPlaybackOn.mockReset();
+    mocks.setPlaybackOn.mockImplementation((on: boolean) => {
+      mocks.store.playbackOn = on;
+    });
+  });
+
+  afterEach(() => {
+    mocks.store.playbackOn = false;
+    mocks.setPlaybackOn.mockReset();
+  });
+
+  it('ends full screen, so the conversation it opens is on screen, pre-filled and unsent', async () => {
+    await render();
+    expect(mocks.classroomProps!.fullscreen).toBe(true);
+
+    await fixWithAgent('Please fix page 3.');
+    await act(async () => {});
+
+    // Exactly the pane's own "exit full screen": the classroom stays mounted.
+    expect(mocks.setPlaybackOn).toHaveBeenCalledWith(false);
+    expect(mocks.classroomProps!.fullscreen).toBe(false);
+    expect(mocks.classroomMounts).toBe(1);
+    expect(chatPane()).not.toBeNull();
+    expect(chatPane()!.getAttribute('aria-hidden')).toBeNull();
+    expect(composerText(container!.querySelector<HTMLElement>(COMPOSER_INPUT)!)).toBe(
+      '@stage-1 name Please fix page 3.',
+    );
+    expect(mocks.startFirstMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('fix with agent while the editor has a pending save', () => {
+  const fixWithAgent = (prefill: string) =>
+    act(async () =>
+      (
+        mocks.classroomProps!.onAgentFix as (request: { courseId: string; prefill: string }) => void
+      )({ courseId: 'stage-1', prefill }),
+    );
+
+  beforeEach(() => {
+    serve();
+  });
+
+  it('opens the conversation only once the save has settled', async () => {
+    await render();
+    const settled = deferred<void>();
+    mocks.settlePendingStageSave.mockReturnValue(settled.promise);
+
+    await fixWithAgent('Please fix page 3.');
+    await act(async () => {});
+
+    // The save is still on its way: nothing has been opened or pre-filled.
+    expect(mocks.settlePendingStageSave).toHaveBeenCalledTimes(1);
+    const input = container!.querySelector<HTMLElement>(COMPOSER_INPUT);
+    expect(input ? composerText(input) : '').not.toContain('Please fix page 3.');
+
+    await act(async () => {
+      settled.resolve();
+    });
+    await act(async () => {});
+
+    expect(composerText(container!.querySelector<HTMLElement>(COMPOSER_INPUT)!)).toBe(
+      '@stage-1 name Please fix page 3.',
+    );
+    expect(mocks.startFirstMessage).not.toHaveBeenCalled();
+  });
+
+  it('drops the hand-off when the workspace moved on while the save settled', async () => {
+    await render();
+    const settled = deferred<void>();
+    mocks.settlePendingStageSave.mockReturnValue(settled.promise);
+
+    await fixWithAgent('Please fix page 3.');
+    // The teacher opens My courses before the save settles.
+    await act(async () => (mocks.railProps!.onOpenView as (view: string) => void)('courses'));
+    await act(async () => {
+      settled.resolve();
+    });
+    await act(async () => {});
+
+    // Nothing was opened and nothing was pre-filled.
+    const input = container!.querySelector<HTMLElement>(COMPOSER_INPUT);
+    expect(input ? composerText(input) : '').not.toContain('Please fix page 3.');
+    expect(mocks.startFirstMessage).not.toHaveBeenCalled();
+  });
+
+  it('drops the hand-off when the shell unmounted while the save settled', async () => {
+    // A conversation beside the course: starting a new one navigates.
+    mocks.searchParams = new URLSearchParams('course=stage-1&session=session-1');
+    await render();
+    expect(mocks.classroomProps).not.toBeNull();
+    const settled = deferred<void>();
+    mocks.settlePendingStageSave.mockReturnValue(settled.promise);
+
+    await fixWithAgent('Please fix page 3.');
+    await act(async () => root?.unmount());
+    root = null;
+    const pushesBefore = mocks.routerPush.mock.calls.length;
+    await act(async () => {
+      settled.resolve();
+    });
+    await act(async () => {});
+
+    // No navigation happened after the shell was gone.
+    expect(mocks.routerPush.mock.calls.length).toBe(pushesBefore);
+  });
+});
+
+describe('fix with agent: standalone classroom arrival while course is generating', () => {
+  afterEach(() => {
+    dropStagedAgentFix();
+    mocks.stageStore = { isOwner: true, courseGenerating: false };
+  });
+
+  it('holds the staged request until courseGenerating clears, then applies it', async () => {
+    // Simulate: access is owner, but the run-course read hasn't finished yet.
+    mocks.stageStore = { isOwner: true, courseGenerating: true };
+    stageAgentFixForWorkspace({ courseId: 'stage-1', prefill: 'Fix page 3.' }, Date.now());
+    serve();
+    await render();
+    await act(async () => {});
+
+    // The request must still be in sessionStorage: not consumed yet.
+    expect(peekStagedAgentFix()).not.toBeNull();
+    // Composer must be empty.
+    const input = container!.querySelector<HTMLElement>(COMPOSER_INPUT);
+    expect(input ? composerText(input) : '').not.toContain('Fix page 3.');
+
+    // Run finishes: courseGenerating → false. Shell re-renders and re-runs the effect.
+    await act(async () => {
+      mocks.stageStore = { isOwner: true, courseGenerating: false };
+    });
+    await render();
+    await act(async () => {});
+
+    // Now the request is consumed and the prefill appears in the composer.
+    expect(peekStagedAgentFix()).toBeNull();
+    const inputAfter = container!.querySelector<HTMLElement>(COMPOSER_INPUT);
+    expect(inputAfter ? composerText(inputAfter) : '').toContain('Fix page 3.');
+    expect(mocks.startFirstMessage).not.toHaveBeenCalled();
+  });
+
+  it('drops the staged request when the viewer is not the owner', async () => {
+    mocks.courses = {
+      classrooms: [],
+      folders: [],
+      state: 'ready',
+      reload: vi.fn(() => Promise.resolve()),
+      importInput: null,
+      moveCourse: vi.fn(),
+      deleteCourse: vi.fn(),
+    };
+    stageAgentFixForWorkspace({ courseId: 'stage-1', prefill: 'Fix page 3.' }, Date.now());
+    serve();
+    await render();
+    await act(async () => {});
+
+    // No owner in the course list, and the stage-meta probe answers
+    // `isOwner: false` → access 'viewer': the request is dropped, not kept.
+    expect(peekStagedAgentFix()).toBeNull();
+    const input = container!.querySelector<HTMLElement>(COMPOSER_INPUT);
+    expect(input ? composerText(input) : '').not.toContain('Fix page 3.');
+    expect(mocks.startFirstMessage).not.toHaveBeenCalled();
   });
 });

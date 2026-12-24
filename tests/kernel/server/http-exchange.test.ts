@@ -30,6 +30,7 @@ const TOKEN = 'local-token-for-tests';
 const SERVICE_KEY = 's'.repeat(40);
 const RUN = '/v1/generations/run-AAAAAAAAAAAAAAAA';
 const UNTIL = { timeout: 5_000, interval: 10 };
+const itOnPosix = it.skipIf(process.platform === 'win32');
 
 type Item = StreamItem<OperationFrame<'streamGenerationEvents'>>;
 
@@ -179,7 +180,9 @@ describe('a command request', () => {
     expect(status).toBe(413);
   });
 
-  it('stops reading a body without a length once it passes the limit', async () => {
+  // Windows drops an answer that arrives before the reset of a connection with
+  // unread data, so the client there sees ECONNRESET and no 413.
+  itOnPosix('stops reading a body without a length once it passes the limit', async () => {
     const base = await serve({ startGeneration: start });
     let written = 0;
     const answer = await new Promise<{ status: number; code: string }>((resolve, reject) => {
@@ -345,6 +348,28 @@ describe('a stream request', () => {
     const { length } = written;
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(written).toHaveLength(length);
+  });
+
+  it('follows a backlog with a comment, long before the next heartbeat', async () => {
+    const written: string[] = [];
+    const res = {
+      writeHead: () => res,
+      flushHeaders: () => undefined,
+      write: (chunk: string) => written.push(chunk) > 0,
+      end: () => res,
+    } as unknown as ServerResponse;
+    const stop = new AbortController();
+    const backlog = (async function* (): AsyncGenerator<Item> {
+      yield event(1);
+      yield { frame: { type: 'caught_up', from: 0, seq: 1 } };
+      await new Promise((resolve) => stop.signal.addEventListener('abort', resolve));
+    })();
+    const sent = sendSse(res, backlog, stop.signal);
+    await vi.waitFor(() => expect(written).toHaveLength(3), UNTIL);
+    expect(written[1]).toContain('caught_up');
+    expect(written[2]).toBe(': ping\n\n');
+    stop.abort();
+    await sent;
   });
 });
 

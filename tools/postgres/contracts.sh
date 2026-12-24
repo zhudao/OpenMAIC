@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/server.sh"
 lab=$1
-PG_CONTRACT_URL="postgresql://pgtest:$(cat "$lab/password")@localhost:5467/postgres?host=${lab//\//%2F}%2Fsocket&sslmode=disable"
+PG_CONTRACT_URL=$(server_url "$lab" postgres)
 export PG_CONTRACT_URL STORAGE_PG_CONTRACT_REQUIRED=1
+# The assessment script compares resolved paths, so a short name like RUNNER~1 must not appear.
+if [[ -n $windows ]]; then
+  TEMP=$(cygpath -l -w /tmp)
+  export TEMP TMP=$TEMP
+fi
 node --input-type=module - "$2" <<'JS'
 import assert from 'node:assert/strict';
 import pg from 'pg';
+const tcp = process.platform === 'win32';
 const client = new pg.Client({ connectionString: process.env.PG_CONTRACT_URL });
 await client.connect();
 try {
@@ -13,32 +20,49 @@ try {
     SELECT datcollate, datctype, current_setting('data_checksums') AS checksums,
            current_setting('listen_addresses') AS listens, inet_server_addr() AS tcp,
            'École' ILIKE 'é%' AS accent, 'Москва' ILIKE 'моск%' AS russian,
-           (SELECT bool_and(auth_method = 'scram-sha-256')
-              FROM pg_hba_file_rules WHERE type = 'local') AS scram
-    FROM pg_database WHERE datname = current_database()`);
+           (SELECT bool_and(auth_method = CASE type WHEN $1 THEN 'scram-sha-256' ELSE 'reject' END)
+              FROM pg_hba_file_rules) AS rules
+    FROM pg_database WHERE datname = current_database()`, [tcp ? 'host' : 'local']);
   assert.deepEqual(rows, [{ datcollate: 'C', datctype: process.argv[2], checksums: 'on',
-    listens: '', tcp: null, accent: true, russian: true, scram: true }]);
-  // remove-euc-tw-big5.patch: a distinct catalog version, no dangling references,
-  // and the UTF8 conversions for both encodings still work in each direction.
+    listens: tcp ? '127.0.0.1' : '', tcp: tcp ? '127.0.0.1' : null,
+    accent: true, russian: true, rules: true }]);
+  // Stock catalogs, so official PostgreSQL 16 servers accept the data directory.
   const { rows: catalog } = await client.query(`
     SELECT catalog_version_no AS version,
-      (SELECT count(*)::int FROM pg_conversion c LEFT JOIN pg_proc p ON p.oid = c.conproc
-        WHERE p.oid IS NULL) AS dangling,
-      (SELECT count(*)::int FROM pg_conversion
-        WHERE ARRAY[conforencoding, contoencoding] <@ ARRAY[pg_char_to_encoding('BIG5'),
-          pg_char_to_encoding('EUC_TW'), pg_char_to_encoding('MULE_INTERNAL')]) AS direct,
       encode(convert_to('中文', 'BIG5'), 'hex') AS big5,
       convert_from('\\xa4a4a4e5', 'BIG5') AS from_big5,
       encode(convert_to('中文', 'EUC_TW'), 'hex') AS euc_tw,
       convert_from('\\xc4e3c5c6', 'EUC_TW') AS from_euc_tw
     FROM pg_control_system()`);
-  assert.deepEqual(catalog, [{ version: 202307079, dangling: 0, direct: 0,
+  assert.deepEqual(catalog, [{ version: 202307071,
     big5: 'a4a4a4e5', from_big5: '中文', euc_tw: 'c4e3c5c6', from_euc_tw: '中文' }]);
   // The validator loads the library and resolves the symbol of every C function.
-  const { rows: [{ validated }] } = await client.query(`
-    SELECT count(fmgr_c_validator(p.oid))::int AS validated
-    FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE l.lanname = 'c'`);
-  assert(validated > 0);
+  // Only the module we leave out may be missing, and only for its six functions.
+  const { rows: functions } = await client.query(`
+    SELECT p.oid, p.proname, p.probin FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+    WHERE l.lanname = 'c' ORDER BY p.proname`);
+  const missing = [];
+  for (const { oid, proname, probin } of functions) {
+    try {
+      await client.query('SELECT fmgr_c_validator($1::oid)', [oid]);
+    } catch (error) {
+      assert.equal(probin, '$libdir/euc_tw_and_big5', `${proname}: ${error.message}`);
+      assert.equal(error.code, '58P01', `${proname}: ${error.message}`);
+      missing.push(proname);
+    }
+  }
+  assert.deepEqual(missing, ['big5_to_euc_tw', 'big5_to_mic', 'euc_tw_to_big5', 'euc_tw_to_mic',
+    'mic_to_big5', 'mic_to_euc_tw']);
+  assert(functions.length > missing.length);
+  // Calling one fails that statement. The transaction can roll back to a savepoint.
+  await client.query('BEGIN');
+  await client.query('CREATE TEMP TABLE kept AS SELECT 1 AS id');
+  await client.query('SAVEPOINT before_conversion');
+  await assert.rejects(client.query(`SELECT convert('\\xa4a4a4e5', 'BIG5', 'EUC_TW')`),
+    { code: '58P01' });
+  await client.query('ROLLBACK TO before_conversion');
+  await client.query('COMMIT');
+  assert.deepEqual((await client.query('SELECT id FROM kept')).rows, [{ id: 1 }]);
 } finally {
   await client.end();
 }
@@ -57,8 +81,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const { testResults } = JSON.parse(readFileSync(process.argv[2]));
 for (const suite of ['schema-bootstrap-all.pg.test.ts', 'pbl/v3/runtime.pg.test.ts']) {
-  const result = testResults.find(({ name }) => name.endsWith('/' + suite));
-  assert(result?.assertionResults.length && result.assertionResults.every(t => t.status === 'passed'),
+  const tests = testResults.find(({ name }) => name.endsWith('/' + suite))?.assertionResults ?? [];
+  const others = tests.filter(({ status }) => status !== 'passed');
+  // Two PBL tests need directory handles, which Python on Windows lacks.
+  const allowed = process.platform === 'win32' && suite.startsWith('pbl/') ? 2 : 0;
+  assert(tests.length && others.length <= allowed && !others.some(t => t.status === 'failed'),
     `Missing or skipped contracts: ${suite}`);
 }
 JS

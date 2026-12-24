@@ -88,6 +88,8 @@ export const workbenchEn = {
      * comma in Chinese, "A, B" everywhere else.
      */
     multiAnswerSeparator: ', ',
+    answeredElsewhere: 'Already answered elsewhere.',
+    answeredElsewhereKept: 'Already answered elsewhere. Your text was not sent.',
   },
   material: {
     remove: 'Remove {{name}}',
@@ -380,6 +382,7 @@ export const workbenchEn = {
       createStage: 'Create classroom',
       renameStage: 'Rename classroom',
       readStageOutline: 'Read classroom outline',
+      listCourseIssues: 'Check classroom issues',
     },
     chip: {
       seconds: '{{count}} sec',
@@ -474,6 +477,7 @@ export const workbenchEn = {
       createStage: 'Could not create the classroom',
       renameStage: 'Could not rename the classroom',
       readStageOutline: 'Could not read the classroom outline',
+      listCourseIssues: 'Could not check the classroom for issues',
       generic: 'Tool call failed',
     },
     progress: {
@@ -555,6 +559,8 @@ export const workbenchZh = {
     inFormBelow: '在下方表单里回答',
     inPreview: '在右侧预览中回答',
     multiAnswerSeparator: '、',
+    answeredElsewhere: '问题已在别处回答。',
+    answeredElsewhereKept: '问题已在别处回答，这条没有发送。',
   },
   material: {
     remove: '移除 {{name}}',
@@ -817,6 +823,7 @@ export const workbenchZh = {
       createStage: '新建课堂',
       renameStage: '重命名课堂',
       readStageOutline: '读取课堂大纲',
+      listCourseIssues: '检查课堂问题',
     },
     chip: {
       seconds: '{{count}} 秒',
@@ -911,6 +918,7 @@ export const workbenchZh = {
       createStage: '课堂没能建好',
       renameStage: '课堂没能改名',
       readStageOutline: '课堂大纲没能读出来',
+      listCourseIssues: '课堂问题没能查出来',
       generic: '调用失败',
     },
     progress: {
