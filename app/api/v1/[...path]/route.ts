@@ -9,7 +9,12 @@
  *
  *     503 `RUNTIME_UNAVAILABLE` while the Runtime cannot be reached.
  */
-import { IDEMPOTENCY_KEY_HEADER, operations, type OperationDefinition } from '@/runtime/contract';
+import {
+  IDEMPOTENCY_KEY_HEADER,
+  operations,
+  type ErrorCode,
+  type OperationDefinition,
+} from '@/runtime/contract';
 import { matchRoute } from '@/runtime/server/router';
 import { resolveSetCookies } from '@/lib/server/identity/set-cookie';
 import { withRequestOwner } from '@/lib/server/identity/with-owner';
@@ -23,7 +28,7 @@ import {
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function refuse(status: number, code: string, message: string, headers: Headers) {
+function refuse(status: number, code: ErrorCode, message: string, headers: Headers) {
   headers.set('cache-control', 'no-store');
   return Response.json({ error: { code, message } }, { status, headers });
 }
@@ -32,6 +37,7 @@ function refuse(status: number, code: string, message: string, headers: Headers)
  * Whether a command can come from another site's page. A form cannot declare
  * JSON, and a script of another origin needs a CORS preflight for it, which
  * this app does not grant; `Sec-Fetch-Site` says so where the browser sends it.
+ * A `PUT` needs that preflight whatever it carries.
  */
 function isFromAnotherSite(headers: Headers): boolean {
   const site = headers.get('sec-fetch-site');
@@ -66,7 +72,7 @@ async function forward(req: Request): Promise<Response> {
       return refuse(403, 'FORBIDDEN', 'Commands are accepted from this site only', ownerHeaders);
     }
     let body: ArrayBuffer | undefined;
-    if (operation.body) {
+    if (operation.body || operation.method === 'PUT') {
       const maxBytes = operation.maxBodyBytes!;
       const read = await readCapped(req, maxBytes);
       if (!read) {
@@ -108,4 +114,4 @@ async function forward(req: Request): Promise<Response> {
   });
 }
 
-export { forward as GET, forward as POST };
+export { forward as GET, forward as POST, forward as PUT };

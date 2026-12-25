@@ -7,6 +7,9 @@
 import type { Static, TSchema } from 'typebox';
 import { describe, expectTypeOf, it } from 'vitest';
 
+import type { LearningView } from '@/lib/pbl/v3/types';
+import type { LearningWorkbench } from '@/lib/pbl/v3/workbench';
+import type { LearningReport } from '@/lib/pbl/v3/report';
 import type { namedSchemas } from '@/runtime/contract/routes';
 import type * as Sdk from '@/runtime/contract/generated/sdk';
 import type { GenerationRunInput, GenerationRunSnapshot } from '@/lib/server/generation/run/types';
@@ -26,6 +29,32 @@ type Checks = {
   >;
 };
 type SdkTypes = {
+  PblScene: Sdk.PblScene;
+  ProjectReference: Sdk.ProjectReference;
+  SampleReference: Sdk.SampleReference;
+  PblProject: Sdk.PblProject;
+  PblHistory: Sdk.PblHistory;
+  PblBoard: Sdk.PblBoard;
+  PblFile: Sdk.PblFile;
+  PblReport: Sdk.PblReport;
+  PblCommandResult: Sdk.PblCommandResult;
+  PblTerminal: Sdk.PblTerminal;
+  PblWorkspace: Sdk.PblWorkspace;
+  PblStudy: Sdk.PblStudy;
+  PblStudyFrame: Sdk.PblStudyFrame;
+  PblStudyReceipt: Sdk.PblStudyReceipt;
+  ClassroomChatPosition: Sdk.ClassroomChatPosition;
+  ClassroomChatControllerToken: Sdk.ClassroomChatControllerToken;
+  ClassroomChatSelection: Sdk.ClassroomChatSelection;
+  ProgressClassroomChatBody: Sdk.ProgressClassroomChatBody;
+  StartClassroomChatBody: Sdk.StartClassroomChatBody;
+  AskClassroomChatBody: Sdk.AskClassroomChatBody;
+  StopClassroomChatBody: Sdk.StopClassroomChatBody;
+  ResumeClassroomChatBody: Sdk.ResumeClassroomChatBody;
+  ClassroomChatFragment: Sdk.ClassroomChatFragment;
+  ClassroomChatSnapshot: Sdk.ClassroomChatSnapshot;
+  ClassroomChatEvent: Sdk.ClassroomChatEvent;
+  ClassroomChatStreamFrame: Sdk.ClassroomChatStreamFrame;
   ErrorBody: Sdk.ErrorBody;
   ResourceRef: Sdk.ResourceRef;
   CommandReceipt: Sdk.CommandReceipt;
@@ -76,6 +105,19 @@ type SdkTypes = {
   RenameSessionBody: Sdk.RenameSessionBody;
   SessionEvent: Sdk.SessionEvent;
   SessionStreamFrame: Sdk.SessionStreamFrame;
+  MaterialProcessing: Sdk.MaterialProcessing;
+  MaterialFailure: Sdk.MaterialFailure;
+  MaterialListItem: Sdk.MaterialListItem;
+  MaterialLimits: Sdk.MaterialLimits;
+  MaterialList: Sdk.MaterialList;
+  MaterialPart: Sdk.MaterialPart;
+  MaterialImage: Sdk.MaterialImage;
+  MaterialSnapshot: Sdk.MaterialSnapshot;
+  RegisterMaterialBody: Sdk.RegisterMaterialBody;
+  RenameMaterialBody: Sdk.RenameMaterialBody;
+  MoveMaterialBody: Sdk.MoveMaterialBody;
+  MaterialFolder: Sdk.MaterialFolder;
+  MaterialFolderList: Sdk.MaterialFolderList;
   ResourceChanged: Sdk.ResourceChanged;
   NotificationFrame: Sdk.NotificationFrame;
   ConnectionFile: Sdk.ConnectionFile;
@@ -97,6 +139,12 @@ describe('runtime SDK types', () => {
     expectTypeOf<
       GenerationRunSnapshot & { media: Record<string, Sdk.GenerationMediaState> }
     >().toExtend<Sdk.GenerationSnapshot>();
+  });
+
+  it('accepts the current study, workspace and report projections', () => {
+    expectTypeOf<LearningView>().toExtend<Sdk.PblStudy['view']>();
+    expectTypeOf<LearningWorkbench>().toExtend<Sdk.PblWorkspace>();
+    expectTypeOf<LearningReport>().toExtend<Sdk.PblReport>();
   });
 
   it('types the inputs and answers of each operation', () => {
@@ -126,7 +174,51 @@ describe('runtime SDK types', () => {
     const typeOnly = (_: () => unknown) => undefined;
 
     typeOnly(() => client.getCapabilities());
+    typeOnly(() =>
+      client.createPblSample({
+        idempotencyKey: 'k',
+        body: {
+          id: 's',
+          // @ts-expect-error catalog samples cannot bind a learner-supplied asset
+          project: { id: 'sample', version: '1', assetId: 'asset' },
+        },
+      }),
+    );
+    typeOnly(() =>
+      client.openPblStudy({ idempotencyKey: 'k', body: { courseId: 'course', sceneId: 'scene' } }),
+    );
+    typeOnly(() =>
+      client.openPblStudy({
+        idempotencyKey: 'k',
+        // @ts-expect-error a scene determines the experience, not a client-supplied engine
+        body: { courseId: 'course', sceneId: 'scene', engine: 'other' },
+      }),
+    );
+    typeOnly(() =>
+      client.savePblStudy({
+        id: 's',
+        idempotencyKey: 'k',
+        // @ts-expect-error a file save is conditional on the observed content
+        body: { revision: 1, path: 'main.py', text: '' },
+      }),
+    );
     typeOnly(() => client.startGeneration({ idempotencyKey: 'k', body: { requirement: 'r' } }));
+    typeOnly(() =>
+      client.progressClassroomChat({
+        id: 'chat',
+        idempotencyKey: 'p',
+        // @ts-expect-error playback progress needs the controlling page's credential
+        body: { turnSeq: 1, controlSeq: 1, position: null },
+      }),
+    );
+    typeOnly(async () => {
+      const turn = await client.getClassroomChatSnapshot({ id: 'chat' });
+      if (turn.kind === 'discussion') {
+        expectTypeOf(turn.discussionActionId).toBeString();
+        // @ts-expect-error a course discussion has no learner question
+        void turn.question;
+      }
+    });
     // @ts-expect-error a command needs its Idempotency-Key
     typeOnly(() => client.startGeneration({ body: { requirement: 'r' } }));
     // @ts-expect-error requirement is required

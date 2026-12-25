@@ -2,13 +2,12 @@
  * Owner-level extraction of library sources: claim, extract, allocate and
  * publish, on the state in `lib/persistence/owner-material-extraction.ts`.
  *
- * Every upload is extracted here: the knowledge base's and, since both share
- * one format, the home page's and the materials API's. The runner
+ * Every upload is extracted here. The runner
  * ({@link startOwnerExtractionRunner}) starts wherever uploads are served,
- * with or without the workbench. Uploads from before that keep the format and
- * the worker of `lib/server/materials/extraction.ts`. A course reads both
- * (`lib/server/materials/course-materials.ts`); the agent's tools read them
- * through `lib/server/agent-runtime/material-resolver.ts`.
+ * with or without the workbench. A course reads the results through
+ * `lib/server/materials/course-materials.ts`, the agent's tools through
+ * `lib/server/agent-runtime/material-resolver.ts`; both also read the ones
+ * stored before uploads shared this format.
  *
  * ## One run
  *
@@ -48,6 +47,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { AssetQuotaExceededError } from '@openmaic/storage';
 import { AssetRootTargetError } from '@openmaic/storage/asset/pg';
+import type { Queryable } from '@openmaic/storage/document/pg';
 
 import { asrRequestUrl } from '@/lib/audio/asr-providers';
 import { derivedStem, keyframeTitle } from '@/lib/document/extractors/local-media';
@@ -72,12 +72,12 @@ import type { ServerPersistenceProvider } from '@/lib/persistence/server-provide
 import { getMinerUBackend } from '@/lib/pdf/pdf-providers';
 import { DocumentImageParseError } from './document-image-parser';
 import { agentRuntimeConfig } from '@/lib/server/agent-runtime/config';
+import { notifyDurableAgentEvent } from '@/lib/server/agent-runtime/event-notify-bus';
 import {
-  ExtractionResultTooLargeError,
   materialExtractionConcurrency,
   maxExtractionResultBytes,
   perOwnerExtractionLimit,
-} from '@/lib/server/materials/extraction';
+} from '@/lib/server/materials/limits';
 import {
   registerMaterialExtractorWake,
   unregisterMaterialExtractorWake,
@@ -129,6 +129,17 @@ export const OWNER_EXTRACTION_LEASE_TTL_MS = 60_000;
 export const OWNER_EXTRACTION_HEARTBEAT_MS = 5_000;
 /** How long a parsing service may take for one source, over all its requests. */
 export const SERVICE_EXTRACTION_TIMEOUT_MS = 30 * 60_000;
+
+/** An extraction produced more than {@link maxExtractionResultBytes}. */
+class ExtractionResultTooLargeError extends Error {
+  constructor(bytes: number, maxBytes: number) {
+    super(
+      `The extracted text and images take ${Math.ceil(bytes / 1024 / 1024)} MB, more than the ` +
+        `${Math.floor(maxBytes / 1024 / 1024)} MB a material may keep`,
+    );
+    this.name = 'ExtractionResultTooLargeError';
+  }
+}
 
 type Persistence = Pick<ServerPersistenceProvider, 'pool' | 'withTransaction' | 'assetStoreIn'>;
 
@@ -382,7 +393,7 @@ export async function runClaimedOwnerExtraction(
     {
       kind: 'material-extraction',
       materialId: claim.materialId,
-      origin: claim.origin,
+      origin: 'library',
       ownerId: claim.ownerId,
       currentOwnerId: claim.ownerId,
     },
@@ -409,8 +420,7 @@ export async function runClaimedOwnerExtraction(
   const options = resultOptions(outcome.extractor.id);
   const textBytes = Buffer.from(outcome.text, 'utf8');
   const imagesBytes = outcome.images.map((image) => decodeMediaAssetData(image.data));
-  // The cap the classic path puts on its stored result, over the text and
-  // images this run would store; checked before any of them is allocated.
+  // Over the text and images this run would store, before any is allocated.
   const maxBytes = maxExtractionResultBytes();
   const resultBytes = imagesBytes.reduce((sum, bytes) => sum + bytes.byteLength, textBytes.length);
   if (resultBytes > maxBytes) throw new ExtractionResultTooLargeError(resultBytes, maxBytes);
@@ -706,6 +716,10 @@ export interface OwnerExtractionWorkerOptions {
   signal?: AbortSignal;
 }
 
+/** Wake the notification streams of the owner: the processing of its material began or ended. */
+const announce = (db: Queryable, { ownerId }: OwnerExtractionClaim) =>
+  notifyDurableAgentEvent(db, { kind: 'owner-resources', ownerId });
+
 /**
  * Claim and run one source. `false` when there was nothing to claim. A
  * failure is settled under the claim's token; a claim found lost is not
@@ -720,12 +734,14 @@ export async function runNextOwnerExtraction(
   const claim = await dependencies.persistence.withTransaction(async (tx) => {
     // One claim at a time, so the limit per owner holds across claimers.
     await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [CLAIM_LOCK_KEY]);
-    return claimNextOwnerMaterialExtraction(tx, {
+    const claimed = await claimNextOwnerMaterialExtraction(tx, {
       leaseTtlMs: options.leaseTtlMs ?? OWNER_EXTRACTION_LEASE_TTL_MS,
       now: now(),
       createToken: randomUUID,
       perOwnerLimit: options.perOwnerLimit ?? perOwnerExtractionLimit(),
     });
+    if (claimed) await announce(tx, claimed);
+    return claimed;
   });
   if (!claim) return false;
   const lost = new AbortController();
@@ -763,19 +779,21 @@ export async function runNextOwnerExtraction(
       console.warn(`[owner-extraction] ${claim.materialId} failed: ${reason}`);
       await settleOwnerMaterialExtractionFailure(pool, claim, {
         reason,
+        now: now(),
         ...settlementOf(error),
       });
     }
   } finally {
     clearInterval(heartbeat);
   }
+  await announce(pool, claim);
   return true;
 }
 
 /** How a failure settles: whether to try again, its public reason, and what a host reads of it. */
 function settlementOf(
   error: unknown,
-): Omit<Parameters<typeof settleOwnerMaterialExtractionFailure>[2], 'reason'> {
+): Omit<Parameters<typeof settleOwnerMaterialExtractionFailure>[2], 'reason' | 'now'> {
   const host = classifyHostFailure(error);
   const refused = error instanceof ExtractionRefusedError;
   const authorization = error instanceof ModelAuthorizationError ? error : undefined;

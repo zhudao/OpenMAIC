@@ -4,6 +4,8 @@
  */
 import { Type, type Static } from 'typebox';
 
+import { ERROR_CODES } from './error-codes';
+
 /** The resource kinds the contract names. */
 export const ResourceType = Type.Union(
   [
@@ -11,6 +13,10 @@ export const ResourceType = Type.Union(
     Type.Literal('course'),
     Type.Literal('folder'),
     Type.Literal('session'),
+    Type.Literal('material'),
+    Type.Literal('material-folder'),
+    Type.Literal('pbl_study'),
+    Type.Literal('classroom_chat'),
   ],
   { description: 'The kind of resource a reference or notification names.' },
 );
@@ -77,10 +83,14 @@ export const ErrorBody = Type.Object(
   {
     error: Type.Object({
       code: Type.String({
-        description:
-          'Stable and machine-readable: UNAUTHENTICATED, NOT_FOUND, INVALID_REQUEST, IDEMPOTENCY_KEY_REUSED, OWNER_RETIRED, OWNER_BUSY, RUN_STATE_CONFLICT, SESSION_NOT_ACTIVE, QUESTION_CLOSED, ACTIVE_RUN_LIMIT, ...',
+        description: `Stable and machine-readable; choose what to tell the user by it. The runtime's own codes: ${Object.keys(ERROR_CODES).join(', ')}. A host may answer codes of its own.`,
       }),
-      message: Type.String({ description: 'For people; never parse it.' }),
+      reason: Type.Optional(
+        Type.String({
+          description: 'Machine-readable detail, for example the cause of a file conflict.',
+        }),
+      ),
+      message: Type.String({ description: 'English, for diagnosis; never parse it.' }),
     }),
   },
   { description: 'Every non-2xx answer.' },

@@ -10,7 +10,7 @@ import {
   isDocumentWriteRefusedError,
 } from '@openmaic/storage';
 
-import type { CommandReceipt, ResourceRef } from '@/runtime/contract';
+import { hostErrorCode, type CommandReceipt, type ResourceRef } from '@/runtime/contract';
 import { refuse, type ErrorResult } from '@/runtime/server/handler';
 import {
   isLockContention,
@@ -55,7 +55,8 @@ export async function ownerCommand(
   }
 }
 
-function commonRefusal(error: unknown): ErrorResult | undefined {
+/** The refusal of a failure every write of an owner may have. */
+export function commonRefusal(error: unknown): ErrorResult | undefined {
   if (error instanceof CommandKeyReusedError) {
     return refuse(409, 'IDEMPOTENCY_KEY_REUSED', error.message);
   }
@@ -68,7 +69,7 @@ function commonRefusal(error: unknown): ErrorResult | undefined {
   if (isDocumentWriteRefusedError(error)) {
     // A course its generation still writes will take the command later.
     const status = error.code === 'COURSE_GENERATING' ? 409 : 403;
-    return refuse(status, error.code, error.message);
+    return refuse(status, hostErrorCode(error.code), error.message);
   }
   if (error instanceof DocumentNotFoundError) return notFound();
   if (error instanceof DocumentVersionError) {

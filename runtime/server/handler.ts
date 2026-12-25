@@ -5,7 +5,13 @@
  */
 import type { Static, TSchema } from 'typebox';
 
-import type { ErrorBody, OperationId, operations } from '@/runtime/contract';
+import type {
+  ErrorBody,
+  ErrorCode,
+  HostErrorCode,
+  OperationId,
+  operations,
+} from '@/runtime/contract';
 
 import type { AuthenticatedCaller } from './auth';
 
@@ -15,10 +21,12 @@ export interface RuntimeRequestContext<Id extends OperationId = OperationId> {
   readonly caller: AuthenticatedCaller;
   /** Path parameters, decoded and checked against the operation's schema. */
   readonly params: Readonly<Record<string, string>>;
-  /** Checked against the operation's schema; undefined for one without a body. */
-  readonly body: Operation<Id> extends { body: infer Schema extends TSchema }
-    ? Static<Schema>
-    : undefined;
+  /** Checked against the operation's schema, or the bytes of a `PUT`; undefined for one without a body. */
+  readonly body: Operation<Id> extends { method: 'PUT' }
+    ? Buffer
+    : Operation<Id> extends { body: infer Schema extends TSchema }
+      ? Static<Schema>
+      : undefined;
   /** The operation's query parameters, converted and checked against its schema. */
   readonly query: Operation<Id> extends { query: infer Schema extends TSchema }
     ? Static<Schema>
@@ -68,6 +76,12 @@ export interface JsonResult<Id extends OperationId> {
 export type HandlerResult<Id extends OperationId> =
   | JsonResult<Id>
   | {
+      readonly kind: 'bytes';
+      readonly bytes: Uint8Array;
+      /** All of the answer's headers: the transport adds none. */
+      readonly headers: Headers;
+    }
+  | {
       readonly kind: 'stream';
       /**
        * In order; the transport takes the next frame only when it can send it.
@@ -100,7 +114,7 @@ export function json<Id extends OperationId>(
 
 export function refuse(
   status: number,
-  code: string,
+  code: ErrorCode | HostErrorCode,
   message: string,
   headers?: ErrorResult['headers'],
 ): ErrorResult {
