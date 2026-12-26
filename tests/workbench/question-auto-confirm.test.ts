@@ -43,7 +43,7 @@ function question(extra: Partial<ChatNode> = {}): ChatNode {
     kind: 'question',
     text: 'Build this plan?',
     questionOptions: [
-      { id: 'go', label: 'Go ahead', recommended: true },
+      { id: 'go', label: 'Go ahead', recommended: true, autoConfirm: true },
       { id: 'change', label: 'Change it' },
     ],
     ...extra,
@@ -97,6 +97,17 @@ describe('canAutoConfirm', () => {
         node: question({ questionOptions: [{ id: 'a', label: 'A' }] }),
       }),
     ).toBe(false);
+  });
+
+  it('waits for the user when the recommendation is not marked autoConfirm', () => {
+    const upload = question({
+      questionOptions: [
+        { id: 'upload', label: 'I will upload a smaller file', recommended: true },
+        { id: 'skip', label: 'Go on without it' },
+      ],
+    });
+    expect(recommendedOption(upload)?.id).toBe('upload');
+    expect(canAutoConfirm({ ...eligible, node: upload })).toBe(false);
   });
 
   it('treats a multi-select question by the same rules', () => {
@@ -458,6 +469,24 @@ describe('the answer form', () => {
     expect(answers).toEqual([]);
   });
 
+  it('labels a recommendation the user has to act on, and waits for them', async () => {
+    await mount(
+      question({
+        questionOptions: [
+          { id: 'upload', label: 'I will upload a smaller file', recommended: true },
+          { id: 'skip', label: 'Go on without it' },
+        ],
+      }),
+    );
+    const label = container.querySelector('[data-testid="workbench-question-form-recommended"]');
+    expect(label).not.toBeNull();
+    expect(label?.textContent).not.toMatch(/\d+s/);
+    expect(form()?.getAttribute('data-auto-confirm')).not.toBe('running');
+    expect(autoSwitch()).toBeNull();
+    await advance(DURATION * 10);
+    expect(answers).toEqual([]);
+  });
+
   it('does not count down with the preference off, and shows the switch off', async () => {
     useSettingsStore.setState({ autoConfirmRecommendedAnswer: false });
     await mount();
@@ -485,6 +514,54 @@ describe('the answer form', () => {
     });
     await advance(DURATION * 2);
     expect(answers).toEqual([]);
+  });
+
+  describe('with the question open in another tab', () => {
+    let tabs: Set<{ onmessage: ((event: { data: unknown }) => void) | null }>;
+    beforeEach(() => {
+      tabs = new Set();
+      vi.stubGlobal(
+        'BroadcastChannel',
+        class {
+          onmessage: ((event: { data: unknown }) => void) | null = null;
+          constructor(readonly name: string) {
+            tabs.add(this);
+          }
+          postMessage(data: unknown) {
+            for (const tab of tabs) if (tab !== this) tab.onmessage?.({ data });
+          }
+          close() {
+            tabs.delete(this);
+          }
+        },
+      );
+    });
+
+    it('stops when the user is busy with it there', async () => {
+      await mount();
+      const told = new BroadcastChannel('openmaic:question-stopped');
+      await act(async () => told.postMessage(sessionScopedKey(SESSION, 'another question')));
+      expect(form()?.getAttribute('data-auto-confirm')).toBe('running');
+      await act(async () => told.postMessage(key));
+      await advance(DURATION * 2);
+      expect(answers).toEqual([]);
+    });
+
+    it('tells it once when the user touches the question here, or it is answered', async () => {
+      const heard: unknown[] = [];
+      const other = new BroadcastChannel('openmaic:question-stopped');
+      other.onmessage = ({ data }) => heard.push(data);
+      await mount();
+      const press = () => form()?.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      await act(async () => press());
+      await act(async () => press());
+      expect(heard).toEqual([key]);
+      heard.length = 0;
+      await mount();
+      await advance(DURATION);
+      expect(answers).toEqual(['Go ahead']);
+      expect(heard).toEqual([key]);
+    });
   });
 
   it('ignores a lone modifier key', async () => {

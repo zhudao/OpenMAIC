@@ -94,7 +94,6 @@ export const workbenchEn = {
   material: {
     remove: 'Remove {{name}}',
     removeFailed: 'Remove failed upload',
-    uploadFailed: 'Could not upload {{name}}. Please try again.',
     fileTooLarge: 'File too large. Compress or split the file and try again.',
     fileTooLargeWithLimit: 'File too large. Please select a file no larger than {{limit}} MB.',
     unsupportedType: 'Unsupported file type. Please choose a supported file.',
@@ -565,7 +564,6 @@ export const workbenchZh = {
   material: {
     remove: '移除 {{name}}',
     removeFailed: '移除上传失败材料',
-    uploadFailed: '{{name}} 上传失败，请重试',
     fileTooLarge: '文件过大，请压缩或拆分后重试。',
     fileTooLargeWithLimit: '文件过大，请选择不超过 {{limit}}MB 的文件。',
     unsupportedType: '不支持此文件类型，请选择受支持的文件。',
@@ -1026,7 +1024,7 @@ export function createWorkbenchTranslator(locale: string): WorkbenchTranslator {
   return (key, options) => {
     const path = key.replace(/^workbench\./, '').split('.');
     const value = readPath(resource, path);
-    if (typeof value !== 'string') return key;
+    if (typeof value !== 'string') return String(options?.defaultValue ?? key);
     return value.replace(/{{(\w+)}}/g, (_, name: string) => String(options?.[name] ?? ''));
   };
 }

@@ -46,6 +46,7 @@ import {
 } from './material-upload-policy';
 import { fetchMaterialPolicy, type MaterialPolicy } from '@/lib/generation-run-client/api';
 import { uploadMaterialFile } from '@/lib/workbench/material-upload';
+import { UploadRefusedError } from '@/lib/workbench/upload-refused';
 import { RuntimeApiError, type MaterialSnapshot } from '@/runtime/contract/generated/sdk';
 
 export type ChatNodeKind =
@@ -120,11 +121,17 @@ export interface QuestionOption {
   id: string;
   label: string;
   /**
-   * The agent's recommended choice, at most one per question. The answer form
-   * may auto-confirm it (`question-auto-confirm-state.ts`); absent on every
+   * The agent's recommended choice, at most one per question. Absent on every
    * envelope written before the field existed.
    */
   recommended?: true;
+  /**
+   * On the recommended option only: the agent can carry it out with nothing
+   * further from the user, so the answer form may auto-confirm it
+   * (`question-auto-confirm-state.ts`). Absent when the user has to act first,
+   * and on every envelope written before the field existed.
+   */
+  autoConfirm?: true;
 }
 
 export interface ChatNode {
@@ -172,6 +179,8 @@ export interface ChatNode {
    * recognise as the same fact.
    */
   detail?: string;
+  /** System notices only: the code of the failure, which its sentence is chosen by. */
+  errorCode?: string;
   /**
    * System notices only: what the user can DO about it, one short clause on
    * its own line. Separate from `text` so the summary stays a statement of
@@ -911,11 +920,17 @@ function questionOptionsOf(value: unknown): QuestionOption[] {
   if (!Array.isArray(value)) return [];
   return (value as unknown[])
     .map((raw): QuestionOption => {
-      const option = raw as { id?: unknown; label?: unknown; recommended?: unknown } | null;
+      const option = raw as {
+        id?: unknown;
+        label?: unknown;
+        recommended?: unknown;
+        autoConfirm?: unknown;
+      } | null;
       return {
         id: String(option?.id ?? '').trim(),
         label: String(option?.label ?? '').trim(),
         ...(option?.recommended === true ? { recommended: true as const } : {}),
+        ...(option?.autoConfirm === true ? { autoConfirm: true as const } : {}),
       };
     })
     .filter((option) => option.id && option.label);
@@ -1945,6 +1960,10 @@ export function foldEvent(state: WorkbenchFold, event: WorkbenchEvent): Workbenc
                 }
               : {}),
             ...(cause ? { detail: cause } : {}),
+            // The reason of a context-budget failure is said by its own copy.
+            ...(!budgetCopyKey && typeof data.errorCode === 'string'
+              ? { errorCode: data.errorCode }
+              : {}),
           },
         ];
         break;
@@ -2278,7 +2297,7 @@ export class WorkbenchMaterialUploadError extends Error {
     // The owner's asset pool is full (`ASSET_QUOTA_EXCEEDED`): not the
     // per-owner material limits of a 429.
     if (this.status === 507) return t('workbench.material.storageFull');
-    if (this.status !== 413) return this.message;
+    if (this.status !== 413) return t('workbench.material.uploadFailedShort');
     const limit = formatMaterialUploadLimit(this.maxBytes, locale);
     return limit === undefined
       ? t('workbench.material.fileTooLarge')
@@ -2290,7 +2309,7 @@ export class WorkbenchMaterialUploadError extends Error {
     if (this.status === 415) return t('workbench.material.briefUnsupportedType');
     if (this.status === 429) return t('workbench.material.briefQuotaExceeded');
     if (this.status === 507) return t('workbench.material.briefStorageFull');
-    if (this.status !== 413) return this.message;
+    if (this.status !== 413) return t('workbench.material.uploadFailedShort');
     const limit = formatMaterialUploadLimit(this.maxBytes, locale);
     return limit === undefined
       ? t('workbench.material.briefTooLarge')
@@ -2343,11 +2362,12 @@ async function workbenchMaterialPolicy(): Promise<MaterialPolicy | undefined> {
 
 /**
  * Upload one file into the caller's durable material library. `onProgress`
- * hears the share of its bytes sent, 0 to 1.
+ * hears the share of its bytes sent, 0 to 1. `signal` cancels the upload, on
+ * the server too.
  */
 export async function uploadWorkbenchMaterial(
   file: File,
-  { onProgress }: { onProgress?: (sent: number) => void } = {},
+  { onProgress, signal }: { onProgress?: (sent: number) => void; signal?: AbortSignal } = {},
 ): Promise<WorkbenchMaterial> {
   // Some Linux browsers report every OOXML file with the generic
   // `application/vnd.ms-office` MIME (#1497) — resolve the concrete type
@@ -2372,9 +2392,9 @@ export async function uploadWorkbenchMaterial(
   }
   let stored: MaterialSnapshot;
   try {
-    stored = await uploadMaterialFile(file, { mimeType, onProgress });
+    stored = await uploadMaterialFile(file, { mimeType, onProgress, signal });
   } catch (error) {
-    if (!(error instanceof RuntimeApiError)) throw error;
+    if (!(error instanceof RuntimeApiError) || error instanceof UploadRefusedError) throw error;
     throw new WorkbenchMaterialUploadError(error.message, error.status);
   }
   return {

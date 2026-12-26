@@ -247,7 +247,7 @@ One rule decides every control: it is shown only if using it can change somethin
 
 The model settings in the web app read and edit the same tree for the current workspace:
 
-- **Token Plan**: connecting a plan adds its provider with the key and fills the slots the plan recommends that are still unassigned. Disconnecting removes the provider; the slots that used it follow their parents again.
+- **Token Plan**: connecting a plan adds its provider with the key and fills the slots the plan recommends that are still unassigned. A plan with an account, such as Olive, is connected by signing in instead of with a key. Disconnecting removes the provider; the slots that used it follow their parents again.
 - **Model Services**: one tab per capability (language models, images, video, text to speech, speech recognition, document parsing, web search) lists its services. Providers from `openmaic.yml` are shown read-only and without anything about their keys. A service the workspace sets up becomes a workspace provider: its key is write-only and shown only as a mask such as `…abcd`, a custom endpoint is possible for language models only (Azure Speech takes its official regional endpoint, such as `https://<region>.tts.speech.microsoft.com`), and self-hosted services and key pairs are configured in `openmaic.yml`. The test buttons check the saved provider on the server.
 - **Course Model Config**: the main model is the `llm` slot and each pipeline stage is its own slot (following the main model means the stage has no assignment of its own); the image, video, speech, search and transcription switches set their slot to `null`. A locked slot is one read-only line, and a slot on a server default offers **Reset to server default** once a user has changed it.
 
@@ -356,7 +356,6 @@ In 1.7.0, the connection fields below return HTTP 400 with migration instruction
 | `POST /api/parse-pdf` | `apiKey`, `baseUrl`, `providerId` (remote only) |
 | `POST /api/verify-pdf-provider` | `providerId`, `apiKey`, `baseUrl`, `accessKeyId`, `accessKeySecret` |
 | `POST /api/provider/probe-models` | `baseUrl`, `apiKey`, `modelsUrl` |
-| `POST /api/azure-voices` | entire POST endpoint |
 
 Generation requests no longer need to carry keys or model choices: browserless API calls such as `/api/generate-classroom` resolve through the same slots as the web app, for the workspace of the caller.
 
@@ -611,7 +610,13 @@ RENDER_SERVICE_URL=http://render-service:9000
 LOG_LEVEL=info
 LOG_FORMAT=pretty
 LLM_THINKING_DISABLED=false
+
+# Stop sending the generic chat_template_kwargs thinking switch for models
+# missing from the built-in catalogue; for gateways whose upstream rejects it
+# OPENMAIC_UNCATALOGUED_THINKING_BODY_PARAMS=off
 ```
+
+Models that are not in the built-in catalogue receive a generic vLLM-style `chat_template_kwargs.enable_thinking` switch whenever a caller states the thinking mode explicitly — the classroom director does, to keep answers responsive. Some OpenAI-compatible gateways forward the parameter to an upstream that rejects it, and every classroom question then fails with an upstream error. Set `OPENMAIC_UNCATALOGUED_THINKING_BODY_PARAMS=off` to stop sending the switch to those backends.
 
 ## Legacy provider environment variables
 

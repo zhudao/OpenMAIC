@@ -73,10 +73,10 @@ import {
   type WorkbenchMaterial,
 } from '@/lib/workbench/session-store';
 import {
+  commandFailureText,
   isQuestionClosed,
   workbenchSessions,
   type OutgoingMessage,
-  sendFailureText,
 } from '@/lib/workbench/session-client';
 import { useNewChatHost } from '@/lib/workbench/new-chat-host';
 import { useTourActive } from '@/lib/workbench/onboarding';
@@ -129,6 +129,7 @@ import {
   shouldShowWorkbenchEmptyState,
   WorkbenchChatEmptyState,
 } from './chat/empty-state';
+import { whileSending } from '@/lib/workbench/conversation-activity';
 import { invalidateAgentSkills } from '@/lib/workbench/agent-skills';
 import type { AgentFixDraftSeed } from '@/lib/workbench/agent-fix-handoff';
 import { settleSentElementRefs } from '@/lib/workbench/element-ref-send-result';
@@ -143,9 +144,12 @@ async function deliver(
   answer: QuestionAnswer | undefined,
 ): Promise<{ accepted: true; elementRefsAccepted: true; settled: boolean }> {
   const bare = ![message.materials, message.elementRefs, message.courseRefs].some((l) => l?.length);
-  const receipt = await (answer && bare
-    ? workbenchSessions.answerQuestion(sessionId, answer)
-    : workbenchSessions.sendMessage(sessionId, message));
+  const receipt = await whileSending(
+    sessionId,
+    answer && bare
+      ? workbenchSessions.answerQuestion(sessionId, answer)
+      : workbenchSessions.sendMessage(sessionId, message),
+  );
   return {
     accepted: true,
     elementRefsAccepted: true,
@@ -1185,7 +1189,7 @@ export function WorkbenchChat({
       if (!left()) setPendingStop(true);
     } catch (err) {
       // Nothing was accepted, so the button springs back to a pressable STOP.
-      toast.error(err instanceof Error ? err.message : t('workbench.chat.stopFailed'));
+      toast.error(commandFailureText(err, t, 'workbench.chat.stopFailed'));
     } finally {
       if (!left()) {
         stopping.current = false;
@@ -1315,7 +1319,7 @@ export function WorkbenchChat({
         answeredHere.current = null;
         // Still said: the teacher typed that message and should know it did
         // not go. Its text is not put back into the new draft.
-        toast.error(sendFailureText(err, t('workbench.chat.sendFailed')));
+        toast.error(commandFailureText(err, t, 'workbench.chat.sendFailed'));
         if (superseded()) {
           return {
             accepted: false,

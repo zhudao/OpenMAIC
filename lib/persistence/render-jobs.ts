@@ -1,7 +1,7 @@
 /**
- * The table behind the durable video export queue (`RENDER_DURABLE_QUEUE`);
- * the queue itself lives in `lib/server/render-queue/`. This module only owns
- * the schema.
+ * The table behind the durable video export queue; the queue itself lives in
+ * `lib/server/render-queue/`. This module only owns the schema and the claim
+ * step.
  *
  * `render_jobs` holds one row per export. `owner_id` decides who may read,
  * download and cancel it. The uploaded archive and the rendered MP4 are kept
@@ -20,6 +20,38 @@
  */
 import type { Queryable } from '@openmaic/storage/document/pg';
 import { applySchemaMigrations, type SchemaMigrationSet } from '@openmaic/storage/pg-migrations';
+
+/**
+ * Version 2: exports of the Runtime contract.
+ *
+ * `options` is what the client registered. Its parts are the archive alone; a
+ * row of an earlier version has none, and its parts are the whole request body
+ * the render service gets.
+ *
+ * `seq` goes up with every change a reader sees, whoever makes it: a trigger
+ * counts. A lease or its heartbeat is not such a change.
+ */
+const RUNTIME_RENDERS = `
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS options JSONB;
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS seq BIGINT NOT NULL DEFAULT 1;
+
+CREATE OR REPLACE FUNCTION openmaic_bump_render_job_seq() RETURNS trigger AS $$
+BEGIN
+  NEW.seq := OLD.seq + 1;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS openmaic_render_job_seq_trigger ON render_jobs;
+
+CREATE TRIGGER openmaic_render_job_seq_trigger
+BEFORE UPDATE ON render_jobs
+FOR EACH ROW
+WHEN ((OLD.owner_id, OLD.status, OLD.progress)
+  IS DISTINCT FROM
+      (NEW.owner_id, NEW.status, NEW.progress))
+EXECUTE FUNCTION openmaic_bump_render_job_seq();
+`;
 
 export const RENDER_JOB_MIGRATIONS: SchemaMigrationSet = {
   store: 'render-jobs',
@@ -59,10 +91,24 @@ CREATE INDEX IF NOT EXISTS render_jobs_owner_active_idx
   ON render_jobs (owner_id) WHERE status IN ('uploading','queued','dispatched','running');
 `,
     },
+    { version: 2, name: 'runtime_renders', up: RUNTIME_RENDERS },
   ],
 };
 
 /** Create the table, or bring it up to date. Safe on every start. */
 export async function ensureRenderJobSchema(queryable: Queryable): Promise<void> {
   await applySchemaMigrations(queryable, RENDER_JOB_MIGRATIONS);
+}
+
+/** The claim step (`./owner-claims.ts`): an export under way finishes for the account. */
+export async function rekeyRenderJobs(
+  tx: Queryable,
+  fromOwnerId: string,
+  toOwnerId: string,
+): Promise<number> {
+  const moved = await tx.query(
+    'UPDATE render_jobs SET owner_id = $2 WHERE owner_id = $1 RETURNING id',
+    [fromOwnerId, toOwnerId],
+  );
+  return moved.rows.length;
 }

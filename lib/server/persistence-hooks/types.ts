@@ -4,10 +4,9 @@
  * Four points where a host adds product behavior without forking a route:
  *
  * - {@link CourseHooks}: admit or refuse the creation of a course and attach
- *   attributes to it, and hear of it once it is created. The earlier
- *   {@link PersistenceHooks.authorizeCreate} / {@link PersistenceHooks.onCreate}
- *   run inside the transaction that creates the course and are deprecated.
- * - {@link LibraryProvider}: which courses `GET /api/stages` lists.
+ *   attributes to it, and hear of it once it is created.
+ * - {@link LibraryProvider}: which courses the Runtime's `GET /v1/courses` lists
+ *   besides the owner's own.
  * - {@link BeforeAssetAllocate}: refuse an asset upload before anything is
  *   stored or counted against a quota.
  * - {@link AssetByteStoreRegistration}: the byte layer asset bytes live in, for
@@ -28,7 +27,8 @@ export type { Queryable };
  * Who a document write is performed for. Discriminated by `source`, so a hook
  * cannot mistake one kind of write for the other:
  *
- * - `'request'`: a request-driven write (`/api/persistence`, `/api/stages`).
+ * - `'request'`: a request-driven write (`/api/persistence`, `/api/stages/{id}/copy`,
+ *   a command of the Runtime).
  *   `principal` is what the owner identity seam resolved for that request.
  * - `'background'`: an agent run writing on the owner's behalf after the
  *   request that started it has ended. A run records only the owner id, so
@@ -50,15 +50,6 @@ export type DocumentActor =
       readonly principal?: undefined;
     };
 
-/** The answer of {@link PersistenceHooks.authorizeCreate}. */
-export type CreateDecision =
-  | { readonly allow: true }
-  | {
-      readonly allow: false;
-      /** Shown to the client in the `403 CREATE_REFUSED` error body. */
-      readonly message?: string;
-    };
-
 /**
  * String key/value pairs a host attaches to a course when it admits it, kept
  * in `course_host_attributes`. Never shown to the course's owner.
@@ -78,7 +69,11 @@ export type CourseCreateDecision =
       /** Stored with the course (at most 8 KiB as JSON). */
       readonly attributes?: CourseAttributes;
     }
-  | Extract<CreateDecision, { allow: false }>;
+  | {
+      readonly allow: false;
+      /** Shown to the client in the `403 CREATE_REFUSED` error body. */
+      readonly message?: string;
+    };
 
 /**
  * A host's say in the creation of courses. It never receives core's database
@@ -115,18 +110,6 @@ export interface CourseHooks {
   ): void | Promise<void>;
 }
 
-/**
- * Called inside the transaction that creates a course. `tx` is that
- * transaction: statements on it commit or roll back with the course.
- *
- * @deprecated Use {@link CourseHooks}.
- */
-export type DocumentCreateHook<T> = (
-  tx: Queryable,
-  actor: DocumentActor,
-  stageId: string,
-) => Promise<T>;
-
 /** What {@link LibraryProvider.list} is given. */
 export interface LibraryListContext {
   readonly principal: OwnerPrincipal;
@@ -141,15 +124,15 @@ export interface LibraryListContext {
 }
 
 /**
- * Which courses `GET /api/stages` lists for a principal.
+ * Which courses the Runtime lists for a principal besides its own
+ * (`GET /v1/courses`), and lets it read (`lib/server/courses/access.ts`).
  *
- * The provider chooses ids; it does not build list items. The route turns the
- * ids into the same `DocumentSummary` items it has always returned, in the
- * order the provider gave (duplicates keep their first position), and drops
- * every id the document read path would refuse -- one without an ownership
- * row, or a deleted course. A provider therefore cannot make a course appear
- * that `GET /api/stages/{id}` would not serve. `folderId` is reported only for
- * the principal's own courses: another owner's folder means nothing here.
+ * The provider chooses ids; it does not build list items. The Runtime lists
+ * them among the owner's own courses, the last changed first, without
+ * duplicates, and drops every id that names no live course -- one without an
+ * ownership row, or a deleted course. A provider cannot hide the principal's
+ * own courses. `folderId` is reported only for the principal's own courses:
+ * another owner's folder means nothing here.
  *
  * Reads are capability-by-id, so listing an id is handing it out: a provider
  * lists another owner's course only when the principal is entitled to know
@@ -203,29 +186,8 @@ export type BeforeAssetAllocate = (
 export interface PersistenceHooks {
   /** Short label for logs and boot errors. */
   readonly name: string;
-  /**
-   * The creation of courses. Cannot be combined with the deprecated
-   * {@link authorizeCreate} and {@link onCreate}.
-   */
+  /** The creation of courses. */
   readonly courses?: CourseHooks;
-  /**
-   * May this actor create this course? Called once per created course, inside
-   * the create transaction, after the course rows are written and before
-   * {@link onCreate}. A refusal rolls the transaction back and answers
-   * `403 CREATE_REFUSED`.
-   *
-   * @deprecated Use {@link CourseHooks.authorizeCreate}.
-   */
-  readonly authorizeCreate?: DocumentCreateHook<CreateDecision>;
-  /**
-   * Side effects that must exist exactly when the course does. Called once per
-   * created course, inside the create transaction, after
-   * {@link authorizeCreate} allowed it. A throw rolls the whole create back.
-   *
-   * @deprecated Return attributes from {@link CourseHooks.authorizeCreate}
-   * and write the host's own rows in {@link CourseHooks.onCreated}.
-   */
-  readonly onCreate?: DocumentCreateHook<void>;
   readonly library?: LibraryProvider;
   readonly beforeAssetAllocate?: BeforeAssetAllocate;
 }

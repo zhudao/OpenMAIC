@@ -3,7 +3,7 @@
  * the failed scene's card: a sentence chosen by the step and the error code
  * the run recorded for it. The run's own message is for technical details.
  */
-import { errorText } from '@/lib/i18n/error-text';
+import { errorText, hostErrorText } from '@/lib/i18n/error-text';
 import type { GenerationRunFailure } from '@/lib/server/generation/run/types';
 
 export type FailureText =
@@ -14,7 +14,10 @@ export type FailureText =
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
-export function translateFailureText(text: FailureText, t: Translate): string {
+/** `code` is the failure's own: a sentence the host has for it comes before any other. */
+export function translateFailureText(text: FailureText, t: Translate, code?: string): string {
+  const host = hostErrorText(t, code);
+  if (host) return host;
   if ('general' in text) return errorText(t, text.code, text.general);
   return 'key' in text ? t(text.key, { defaultValue: text.fallback }) : text.text;
 }
@@ -30,8 +33,20 @@ export function providerFailureText(failure: {
       ? { key: failure.messageKey, fallback: failure.message }
       : { text: failure.message };
   }
-  if (failure.errorCode === 'PROVIDER_QUOTA_EXHAUSTED')
-    return { key: 'errors.PROVIDER_QUOTA_EXHAUSTED' };
+  if (
+    failure.errorCode === 'PROVIDER_QUOTA_EXHAUSTED' ||
+    failure.errorCode === 'PLAN_CONNECTION_EXPIRED'
+  )
+    return { key: `errors.${failure.errorCode}` };
+}
+
+/**
+ * The owner's asset pool had no room for what the run produced. Checked before
+ * the step, because the sentence is the same wherever the run ran out.
+ */
+export function storageFullText(failure: { errorCode?: string }): FailureText | undefined {
+  if (failure.errorCode === 'ASSET_QUOTA_EXCEEDED') return { key: 'generation.storageFull' };
+  return undefined;
 }
 
 export function isNarrationFailureStep(step: string | null | undefined): boolean {
@@ -59,6 +74,8 @@ export function pendingSceneFailureText(
   if (failure.errorCode === 'QWEN_VC_RECLONE_REQUIRED') {
     return { key: 'generation.qwenCloneNewGenerationHint' };
   }
+  const storage = storageFullText(failure);
+  if (storage) return storage;
   const provider = providerFailureText(failure);
   if (provider) return provider;
   if (isNarrationFailureStep(failure.step)) return { key: 'generation.speechFailed' };
@@ -71,6 +88,8 @@ export function sceneFailureText(failure: {
   errorCode?: string;
   messageKey?: string;
 }): FailureText {
+  const storage = storageFullText(failure);
+  if (storage) return storage;
   const provider = providerFailureText(failure);
   if (provider) return provider;
   if (failure.errorCode === 'GENERATION_FAILED') {
@@ -84,6 +103,8 @@ export function runFailureText(
 ): FailureText {
   if (failure.errorCode === 'QWEN_VC_RECLONE_REQUIRED')
     return { key: 'generation.qwenCloneNewGenerationHint' };
+  const storage = storageFullText(failure);
+  if (storage) return storage;
   const provider = providerFailureText(failure);
   if (provider) return provider;
   const step = failure.step ?? '';

@@ -5,7 +5,6 @@
  * claims, lease generations, event ordering, cancellation, and conversation
  * recovery. A client connection is never part of the execution lifetime.
  */
-import { ModelAuthorizationError } from '@/lib/server/model-config/model-authorization';
 import {
   assertRuntimeSchemaCompatibility,
   isSchemaRefusal,
@@ -117,14 +116,18 @@ import { findDeletedUserSkill } from './user-skills';
 import { AgentMessageLogReader, listAgentUserMessages } from './user-messages';
 import { subscribeAgentEventWakeup } from './event-notify-bus';
 import { getBackgroundDocumentStore } from './owner-scoped-documents';
+import { isDatabaseConnectionError } from '@/lib/persistence/database-connection';
 import { canonicalizeStoredOwner } from '@/lib/persistence/owner-merges';
 import { readSessionTurnAttributes } from '@/lib/persistence/session-turn-attributes';
 import type { GenerationExecutionContext } from '@/lib/server/generation-run-hooks';
 import { getGenerationRunHooks } from '@/lib/server/generation-run-hooks/registry';
 import {
   classifyHostFailure,
+  hostNeedsCurrentOwner,
   runGenerationExecution,
 } from '@/lib/server/generation-run-hooks/runtime';
+import { connectionsOf } from '@/lib/server/connection-text';
+import { runFailureCode } from '@/lib/server/generation/run/failure-code';
 import {
   courseGenerationNotice,
   listCourseGenerations,
@@ -168,7 +171,13 @@ export const MINIMAL_AGENT_TOOL_NAMES = new Set(['ask_user']);
  * when fetching is enabled, and untrusted-content policy always, and
  * the materials block always — static guidance, independent of the material set.
  */
+/**
+ * Whether this worker cannot go on with the session: it lost its lease, or the
+ * database. Without the database nothing more of the run can be recorded, so it
+ * stops as after a lost lease, and the next claim resumes from what is stored.
+ */
 function isLeaseLostError(error: unknown): boolean {
+  if (isDatabaseConnectionError(error)) return true;
   let current = error;
   const visited = new Set<unknown>();
   while (current && typeof current === 'object' && !visited.has(current)) {
@@ -1213,6 +1222,15 @@ function hostFailure(error: unknown) {
   };
 }
 
+/** What `session_end` reports of a failed turn beside its text: the code the user is told it by. */
+function turnFailure(message: string, cause: unknown) {
+  if (contextBudgetReason(message)) return { errorCode: CONTEXT_BUDGET_EXCEEDED };
+  const request = modelRequestFailureCode(message);
+  if (request) return { errorCode: request };
+  const { errorCode, statusCode } = runFailureCode(cause);
+  return { errorCode, ...(statusCode !== undefined ? { statusCode } : {}) };
+}
+
 /** What a host's `wrapExecution` is told of the claimed run. */
 async function agentRunContext(meta: ClaimedAgentSession): Promise<GenerationExecutionContext> {
   const wrapped = getGenerationRunHooks().wrapExecution !== undefined;
@@ -1220,7 +1238,9 @@ async function agentRunContext(meta: ClaimedAgentSession): Promise<GenerationExe
     kind: 'agent-session',
     sessionId: meta.id,
     ownerId: meta.ownerId,
-    currentOwnerId: wrapped ? await canonicalizeStoredOwner(meta.ownerId) : meta.ownerId,
+    currentOwnerId: hostNeedsCurrentOwner()
+      ? await canonicalizeStoredOwner(meta.ownerId)
+      : meta.ownerId,
     stageId: meta.stageId,
     attributes: wrapped ? await readSessionTurnAttributes(meta.id) : {},
     attempt: meta.attempt,
@@ -1546,7 +1566,9 @@ async function executeSession(
           markLeaseLost();
         }
       })
-      .catch((error) => log.warn(`session ${id}: heartbeat failed`, error));
+      .catch((error) => {
+        if (!isDatabaseConnectionError(error)) log.warn(`session ${id}: heartbeat failed`, error);
+      });
   }, config.heartbeatIntervalMs);
   heartbeatTimer.unref?.();
 
@@ -1562,7 +1584,7 @@ async function executeSession(
       const error =
         `session failed ${config.maxAttempts} consecutive unattended attempts; ` +
         'send a new message to retry';
-      emit(LIFECYCLE.sessionEnd, { status: 'failed', error });
+      emit(LIFECYCLE.sessionEnd, { status: 'failed', error, errorCode: 'INTERNAL_ERROR' });
       await flushAll();
       const settled = await store.finishSession(id, WORKER_ID, {
         status: 'failed',
@@ -1767,7 +1789,7 @@ async function executeSession(
         cancelledWhileSettling
           ? { status: 'cancelled' }
           : unsettled
-            ? { status: 'failed', error: TEACHING_UNSETTLED }
+            ? { status: 'failed', error: TEACHING_UNSETTLED, errorCode: 'INTERNAL_ERROR' }
             : { status: 'succeeded', note: 'entry history already terminal' },
       );
       await flushAll();
@@ -1875,7 +1897,9 @@ async function executeSession(
         ? teachingBudget.outputTokens
         : undefined
       : requestDriver.wireMaxOutputTokens;
+    const connections = connectionsOf(driver.connection);
     const requestStream = createCallLlmStreamFn({
+      connections,
       languageModel: driver.connection.model,
       supportsToolImages: driver.connection.modelInfo?.capabilities?.vision,
       maxOutputTokens: wireOutputTokens,
@@ -2269,6 +2293,7 @@ async function executeSession(
               responseIdleTimeoutMs: LLM_FETCH_TIMEOUT_MS,
               onProgress: progress,
               onError: onModelFailure,
+              connections,
               source: 'pbl-context-compaction',
               abortSignal: abort.signal,
             }),
@@ -2305,6 +2330,7 @@ async function executeSession(
     // window) it honors pi's per-call summary cap, which the chunk planner and
     // the post-compaction budget check rely on.
     const summaryStreamFn = createCallLlmStreamFn({
+      connections,
       languageModel: driver.connection.model,
       supportsToolImages: driver.connection.modelInfo?.capabilities?.vision,
       maxOutputTokens: driver.wireMaxOutputTokens,
@@ -2921,11 +2947,7 @@ async function executeSession(
         ...(error
           ? {
               error,
-              ...(host?.reported ?? {
-                errorCode: contextBlocked
-                  ? CONTEXT_BUDGET_EXCEEDED
-                  : (modelRequestFailureCode(error) ?? undefined),
-              }),
+              ...(host?.reported ?? turnFailure(error, modelFailure)),
             }
           : {}),
       });
@@ -2982,10 +3004,7 @@ async function executeSession(
           emit(LIFECYCLE.sessionEnd, {
             status: 'failed',
             error: message,
-            ...(host?.reported ??
-              (error instanceof ModelAuthorizationError
-                ? { errorCode: error.code, statusCode: error.httpStatus }
-                : {})),
+            ...(host?.reported ?? turnFailure(message, error)),
           });
         }
         await flushAll(false);
@@ -3037,12 +3056,7 @@ async function executeSession(
           emit(LIFECYCLE.sessionEnd, {
             status: 'failed',
             error: message,
-            ...(host?.reported ??
-              (error instanceof ModelAuthorizationError
-                ? { errorCode: error.code, statusCode: error.httpStatus }
-                : contextBlocked
-                  ? { errorCode: CONTEXT_BUDGET_EXCEEDED }
-                  : {})),
+            ...(host?.reported ?? turnFailure(message, error)),
           });
         }
         await flushAll(false).catch(() => {});
@@ -3108,7 +3122,10 @@ export function startAgentRunner(
           at: Date.now(),
         }),
       )
-      .catch((error) => log.warn(`runner ${PROCESS_WORKER_ID}: capacity heartbeat failed`, error));
+      .catch((error) => {
+        if (isDatabaseConnectionError(error)) return;
+        log.warn(`runner ${PROCESS_WORKER_ID}: capacity heartbeat failed`, error);
+      });
   };
   speakCapacity();
   const capacityTimer = setInterval(() => speakCapacity(), config.heartbeatIntervalMs);
@@ -3158,7 +3175,9 @@ export function startAgentRunner(
         if (!claimed) break;
       }
     } catch (error) {
-      if (!retireIncompatibleRunner(ctx, error)) log.error('claim scan failed', error);
+      if (!retireIncompatibleRunner(ctx, error) && !isDatabaseConnectionError(error)) {
+        log.error('claim scan failed', error);
+      }
     } finally {
       scanning = false;
     }

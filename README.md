@@ -273,18 +273,17 @@ pnpm build && pnpm start
 Without a `DATABASE_URL` this uses the same database as `pnpm dev`, for you alone
 on this computer. A server for other people needs a `DATABASE_URL`.
 
-By default this one process is everything: it serves the web app, runs the
-background workers and serves the Runtime HTTP API that the web app itself uses
-(see [`runtime/README.md`](runtime/README.md)). The API listens on `127.0.0.1`
-and writes its address and a local token to `data/runtime/connection.json`, or
-beside the bundled database, readable by its owner only.
+This starts two processes: the web server, and the Runtime, which runs the
+background workers and serves the HTTP API that the web app itself uses
+(see [`runtime/README.md`](runtime/README.md)). They stop together, also when one
+of them fails. The API listens on `127.0.0.1` and writes its address and a local
+token to `data/runtime/connection.json`, or beside the bundled database, readable
+by its owner only.
 
-To run the workers and the API in a separate Node process from a source
-checkout, set `DATABASE_URL`, put this in `.env.local` and start `pnpm runtime`
-in a second terminal from the same directory:
+To start and restart them separately, set `DATABASE_URL`, put this in `.env.local`
+and start `pnpm runtime` in a second terminal from the same directory:
 
 ```bash
-OPENMAIC_RUNTIME_MODE=external
 OPENMAIC_RUNTIME_PORT=4000
 OPENMAIC_RUNTIME_URL=http://127.0.0.1:4000
 OPENMAIC_RUNTIME_SERVICE_KEY=   # the output of: openssl rand -base64 48
@@ -293,14 +292,14 @@ OPENMAIC_RUNTIME_SERVICE_KEY=   # the output of: openssl rand -base64 48
 Give both processes the same database, persistent `data/` directory, instance
 secret, model configuration, storage settings and feature flags. Keep the
 Runtime running: while it is away, creating and following courses answers 503,
-and works again once it is back. Remove `OPENMAIC_RUNTIME_MODE` to return to one
-process. More in the [deployment guide](packages/docs/content/docs/deployment.mdx#the-runtime).
+and works again once it is back. Remove `OPENMAIC_RUNTIME_URL` to start both with
+one command again. More in the [deployment guide](packages/docs/content/docs/deployment.mdx#the-runtime).
 
 The `openmaic` command line uses the same API to create courses without the web
 app:
 
 ```bash
-pnpm openmaic serve                                     # runs the runtime, unless one (or the web server) is running
+pnpm openmaic serve                                     # runs the runtime, unless one is running
 pnpm openmaic generate "Teach photosynthesis" --follow  # in a second terminal
 pnpm openmaic runs confirm <id>                         # confirms the outline
 ```
@@ -311,8 +310,8 @@ A generation goes on in the runtime when the command is closed;
 installation, and `pnpm openmaic sessions` talks to the agent of the workbench.
 See [`cli/README.md`](cli/README.md).
 
-Use a process manager or container to keep the server and any separate worker
-running so generation can continue after the browser leaves the page. See the
+Use a process manager or container to keep the server running so generation can
+continue after the browser leaves the page. See the
 [Deployment guide](packages/docs/content/docs/deployment.mdx) for the required
 configuration and for upgrading from 1.1.x.
 
@@ -379,10 +378,10 @@ The Compose file is a **personal installation**: it runs in [single-user mode](#
 <summary><b>Slow-network / China build acceleration</b></summary>
 
 Docker builds support two optional build arguments. Both are empty by default,
-so the standard command above keeps using the upstream Alpine and npm
+so the standard command above keeps using the upstream Debian and npm
 registries.
 
-- `ALPINE_MIRROR` is an Alpine mirror hostname without `https://`.
+- `DEBIAN_MIRROR` is a Debian mirror hostname without `http://`.
 - `NPM_REGISTRY` is a complete npm registry URL.
 
 Use public mirror endpoints only. Do not embed usernames, passwords, or access
@@ -392,7 +391,7 @@ or build provenance.
 With Docker Compose:
 
 ```bash
-ALPINE_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn \
 NPM_REGISTRY=https://registry.npmmirror.com \
 docker compose up --build
 ```
@@ -401,13 +400,13 @@ For a direct image build:
 
 ```bash
 docker build \
-  --build-arg ALPINE_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  --build-arg DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn \
   --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
   -t openmaic:local .
 ```
 
 These arguments do not accelerate Docker Hub pulls, including the Dockerfile
-frontend and the `node:24-alpine` base image. Configure a Docker daemon registry
+frontend and the `node:24-trixie-slim` base image. Configure a Docker daemon registry
 mirror separately if those pulls are slow. The pnpm store cache is reused by the
 same BuildKit builder across builds, subject to normal cache garbage collection;
 the cache only improves performance and is not required for a correct build.
@@ -1048,7 +1047,6 @@ OpenMAIC/
 │   │   ├── chat/               #     Multi-agent discussion (SSE streaming)
 │   │   ├── pbl/                #     Project-Based Learning endpoints
 │   │   ├── persistence/        #     Embedded persistence service (Runtime/Document Store HTTP contracts)
-│   │   ├── export-video/       #     MP4 video export (backs onto render-service)
 │   │   └── ...                 #     generation-runs, materials, quiz-grade, parse-pdf, transcription, etc.
 │   ├── classroom/[id]/         #   Classroom playback page
 │   └── page.tsx                #   Home page (generation input)

@@ -18,7 +18,13 @@ vi.mock('@/lib/hooks/use-i18n', () => ({
   useI18n: () => ({
     locale: 'en-US',
     t: (key: string, values?: Record<string, unknown>) =>
-      values ? `${key}${JSON.stringify(values)}` : key,
+      key === 'hostErrors:NO_BALANCE'
+        ? 'Top up to continue.'
+        : typeof values?.defaultValue === 'string'
+          ? values.defaultValue
+          : values
+            ? `${key}${JSON.stringify(values)}`
+            : key,
   }),
 }));
 
@@ -57,6 +63,7 @@ import {
   fetchMaterialLibraryFolders,
   formatMaterialBytes,
 } from '@/lib/workbench/material-library-client';
+import { UploadRefusedError } from '@/lib/workbench/upload-refused';
 
 const LIMITS = {
   documentMaxBytes: 50 * 1024 * 1024,
@@ -78,6 +85,7 @@ interface Extra {
   extraction?: {
     status: string;
     reasonCode?: string;
+    errorCode?: string;
     reasonValues?: object;
     message?: string;
     parsedLocally?: true;
@@ -831,11 +839,29 @@ describe('uploading from the page', () => {
     await page.dispose();
   });
 
+  it.each([
+    ['the host refused', new UploadRefusedError(429, 'PLAN_LIMIT', 'the raw words')],
+    [
+      'the host did not answer for',
+      new RuntimeApiError(500, 'UPLOAD_CHECK_FAILED', 'the raw words'),
+    ],
+    ['lost its connection', new TypeError('the raw words')],
+  ])('says that an upload that %s has failed, in its own words', async (_, error) => {
+    uploadMaterial = () => Promise.reject(error);
+    const page = await openPage();
+    await chooseFiles(page, [file('plan.pdf')]);
+    await settle(60);
+    const row = page.query('kb-upload-1')?.textContent ?? '';
+    expect(row).toContain('workbench.material.uploadFailedShort');
+    expect(row).not.toContain('the raw words');
+    await page.dispose();
+  });
+
   it('shows a file the server stored even though its answer failed', async () => {
     let kept = false;
     uploadMaterial = async () => {
       kept = true;
-      throw new RuntimeApiError(500, 'INTERNAL_ERROR', 'upload failed');
+      throw new RuntimeApiError(500, 'INTERNAL_ERROR', 'the words of the server');
     };
     library = () =>
       json({ materials: kept ? [source('kept', { name: 'kept.pdf' })] : [], limits: LIMITS });
@@ -843,7 +869,9 @@ describe('uploading from the page', () => {
     await chooseFiles(page, [file('kept.pdf')]);
     await settle(60);
     expect(page.query('kb-material-kept')).not.toBeNull();
-    expect(page.query('kb-upload-1')?.textContent).toContain('upload failed');
+    expect(page.query('kb-upload-1')?.textContent).toContain(
+      'workbench.material.uploadFailedShort',
+    );
     await page.dispose();
   });
 });
@@ -1978,6 +2006,32 @@ describe('the library client and formats', () => {
 });
 
 describe('public extraction failure explanations', () => {
+  it('shows the sentence of the host for its own code, and nothing new for a code without one', async () => {
+    library = () =>
+      json({
+        materials: [
+          source('refused', { extraction: { status: 'failed', errorCode: 'NO_BALANCE' } }),
+          source('unknown', { extraction: { status: 'failed', errorCode: 'OTHER' } }),
+          source('kept-out', {
+            extraction: { status: 'failed', reasonCode: 'refused', errorCode: 'NO_BALANCE' },
+          }),
+        ],
+        limits: LIMITS,
+      });
+    const page = await openPage();
+    const status = page.query('kb-status-refused')!;
+    expect(status.textContent).toBe('workspace.knowledgeBase.status.failed');
+    await act(async () => status.querySelector('button')!.click());
+    await settle();
+    expect(document.querySelector('[role="dialog"]')!.textContent).toBe('Top up to continue.');
+    expect(page.query('kb-status-unknown')!.querySelector('button')).toBeNull();
+    // A file the host refused says so beside the sentence.
+    expect(page.query('kb-status-kept-out')!.textContent).toBe(
+      'workspace.knowledgeBase.failure.refused.label',
+    );
+    await page.dispose();
+  });
+
   it.each(MATERIAL_EXTRACTION_REASON_CODES)(
     'shows the localized %s explanation in a popover',
     async (reasonCode) => {

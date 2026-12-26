@@ -1,6 +1,7 @@
 import { createInstance } from 'i18next';
 import { describe, expect, it } from 'vitest';
 
+import enUS from '@/lib/i18n/locales/en-US.json';
 import zhCN from '@/lib/i18n/locales/zh-CN.json';
 import { applyRunEvent, viewFromSnapshot } from '@/lib/generation-run-client/reducer';
 import {
@@ -47,6 +48,14 @@ describe('what a paused run says', () => {
     });
   });
 
+  it('says that the connection of a plan expired, whichever step met it', () => {
+    for (const step of ['research', 'outline', 'scene:0:content', 'scene:0:narration']) {
+      expect(at(step, { errorCode: 'PLAN_CONNECTION_EXPIRED' })).toEqual({
+        key: 'errors.PLAN_CONNECTION_EXPIRED',
+      });
+    }
+  });
+
   it('chooses the sentence of a scene step or the outline by its code', () => {
     for (const code of ['PROVIDER_AUTH_FAILED', 'RATE_LIMITED', 'MISSING_API_KEY']) {
       expect(at('scene:0:content', { errorCode: code })).toEqual({
@@ -61,6 +70,36 @@ describe('what a paused run says', () => {
     expect(at('scene:2:actions', { errorCode: 'GENERATION_FAILED' })).toEqual({
       key: 'generation.sceneGenerateInvalidResponse',
     });
+  });
+
+  it('says the sentence of the host at every step, in the language it is given in', async () => {
+    const i18n = createInstance();
+    await i18n.init({
+      lng: 'zh-CN',
+      fallbackLng: 'zh-CN',
+      resources: {
+        'zh-CN': { translation: zhCN, hostErrors: { NO_BALANCE: 'zh: Your balance is too low.' } },
+        'en-US': { translation: enUS },
+      },
+    });
+    const errorCode = 'NO_BALANCE';
+    for (const step of [
+      'material-analysis',
+      'research',
+      'outline',
+      'scene:0:content',
+      'scene:2:narration',
+    ]) {
+      const text = at(step, { errorCode });
+      expect(translateFailureText(text, i18n.t, errorCode)).toBe('zh: Your balance is too low.');
+      const english = i18n.getFixedT('en-US');
+      expect(translateFailureText(text, english, errorCode)).toBe(
+        translateFailureText(at(step), english),
+      );
+    }
+    const refused = new RunApiError(402, errorCode, 'raw', 'upload.generateFailed');
+    expect(runErrorText(refused, i18n.t, 'x')).toBe('zh: Your balance is too low.');
+    expect(runErrorText(refused, i18n.getFixedT('en-US'), 'x')).toBe(enUS.upload.generateFailed);
   });
 
   it('never says the message of a failure, whatever its code', async () => {
@@ -173,5 +212,23 @@ describe('what a paused run says', () => {
         'o3',
       ),
     ).toEqual({ code: 'RATE_LIMITED', general: 'generation.sceneGenerateFailed' });
+  });
+
+  it('says a full asset pool the same at every step, before the step’s own sentence', () => {
+    const full = { key: 'generation.storageFull' };
+    // The step's own sentence is wrong here: the material was parsed, its images did not fit.
+    expect(at('material-analysis', { errorCode: 'ASSET_QUOTA_EXCEEDED' })).toEqual(full);
+    expect(at('scene:0:content', { errorCode: 'ASSET_QUOTA_EXCEEDED' })).toEqual(full);
+    expect(at('scene:0:narration', { errorCode: 'ASSET_QUOTA_EXCEEDED' })).toEqual(full);
+    expect(
+      pendingSceneFailureText(
+        { errorCode: 'ASSET_QUOTA_EXCEEDED', step: 'scene:0:narration', outlineId: 'o1' },
+        'o1',
+      ),
+    ).toEqual(full);
+    // The step's sentence is kept for every other code.
+    expect(at('material-analysis', { errorCode: 'INTERNAL_ERROR' })).toEqual({
+      key: 'generation.courseMaterialParseFailed',
+    });
   });
 });

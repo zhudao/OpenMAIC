@@ -118,7 +118,13 @@ vi.mock('next/navigation', () => ({
   useRouter: () => mocks.router,
   useSearchParams: () => mocks.searchParams,
 }));
-vi.mock('@/lib/hooks/use-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }));
+vi.mock('@/lib/hooks/use-i18n', () => {
+  const t = (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key;
+  return { useI18n: () => ({ t }) };
+});
+vi.mock('@/lib/hooks/use-theme', () => ({
+  useTheme: () => ({ theme: 'system', setTheme: () => {} }),
+}));
 vi.mock('sonner', () => ({ toast: { error: mocks.toastError } }));
 vi.mock('@/lib/hooks/use-home-discovery', () => ({
   useHomeDiscovery: () => mocks.courses,
@@ -593,6 +599,87 @@ describe('an upload still in flight when the next hand-over arrives', () => {
   });
 });
 
+describe('the phone’s bottom tabs', () => {
+  const onPhone = () =>
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+  const byId = (id: string) => container!.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+  const tabIds = () =>
+    [...byId('pro-mobile-tabs')!.children].map((tab) => tab.getAttribute('data-testid'));
+  const tap = (id: string) => act(async () => byId(id)!.click());
+
+  it('keeps the draft while the other tabs are open, and clears it only for a fresh home', async () => {
+    onPhone();
+    serve();
+    mocks.searchParams = new URLSearchParams();
+    await render();
+    expect(tabIds()).toEqual(['pro-mobile-tab-home', 'pro-mobile-tab-my']);
+    const composer = container!.querySelector<HTMLElement>(COMPOSER_INPUT)!;
+    await type(composer, 'Half a lesson');
+
+    await tap('pro-mobile-tab-my');
+    expect(mocks.homeProps!.hidden).toBe(true);
+    expect(byId('pro-mobile-tab-my')!.getAttribute('aria-current')).toBe('page');
+    await tap('workspace-mobile-my-courses');
+    expect(byId('workspace-courses-page')).not.toBeNull();
+    expect(byId('pro-mobile-tab-my')!.getAttribute('aria-current')).toBe('page');
+
+    await tap('pro-mobile-tab-home');
+    expect(mocks.homeProps!.hidden).toBe(false);
+    expect(container!.querySelector(COMPOSER_INPUT)).toBe(composer);
+    expect(composerText(composer)).toBe('Half a lesson');
+  });
+
+  it('puts the host’s phone tabs between Home and My, and only those', async () => {
+    onPhone();
+    serve();
+    mocks.searchParams = new URLSearchParams('view=gallery');
+    const page = (id: string, phoneTab?: boolean) => ({
+      id,
+      label: id,
+      icon: Images,
+      phoneTab,
+      render: () => id,
+    });
+    const value = { navItems: [page('gallery', true), page('reports')] };
+    await render(
+      createElement(WorkbenchShellExtensionsProvider, { value }, createElement(WorkspaceShell)),
+    );
+    expect(tabIds()).toEqual([
+      'pro-mobile-tab-home',
+      'pro-mobile-tab-gallery',
+      'pro-mobile-tab-my',
+    ]);
+    expect(byId('pro-mobile-tab-gallery')!.getAttribute('aria-current')).toBe('page');
+    await act(async () => (mocks.railProps!.onOpenView as (view: string) => void)('reports'));
+    expect(byId('pro-mobile-tabs')).toBeNull();
+  });
+
+  it('stays off a conversation, and off wider screens, where My opens home', async () => {
+    onPhone();
+    serve();
+    mocks.searchParams = new URLSearchParams('course=stage-1');
+    await render();
+    expect(byId('pro-mobile-tabs')).toBeNull();
+    await act(async () => root!.unmount());
+    root = null;
+
+    vi.stubGlobal('matchMedia', () => ({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    mocks.searchParams = new URLSearchParams('view=my');
+    await render();
+    expect(byId('pro-mobile-tabs')).toBeNull();
+    expect(byId('workspace-mobile-my')).toBeNull();
+    expect(mocks.routerReplace).toHaveBeenLastCalledWith('/workspace');
+  });
+});
+
 describe('a home conversation created while the knowledge base was opened', () => {
   async function sendFromHome() {
     mocks.searchParams = new URLSearchParams();
@@ -721,7 +808,7 @@ describe('a draft message still on its way when the next hand-over arrives', () 
     const sendingA = await sendAboutA();
     await act(async () => sendingA.reject(new Error('send A failed')));
     expect(composerText(textarea())).toBe('About A');
-    expect(mocks.toastError).toHaveBeenCalledWith('send A failed');
+    expect(mocks.toastError).toHaveBeenCalledWith('workbench.chat.sendFailed');
   });
 
   it('a late success stays in the rail and does not take the new draft over', async () => {
@@ -761,7 +848,7 @@ describe('a draft message still on its way when the next hand-over arrives', () 
     await type(textarea(), 'Typing about B');
 
     await act(async () => sendingA.reject(new Error('send A failed')));
-    expect(mocks.toastError).toHaveBeenCalledWith('send A failed');
+    expect(mocks.toastError).toHaveBeenCalledWith('workbench.chat.sendFailed');
     expect(composerText(textarea())).toBe('Typing about B');
     expect(container!.textContent).toContain('B.pdf');
     expect(container!.textContent).not.toContain('A.pdf');
@@ -998,7 +1085,7 @@ describe('a request still on its way when the teacher switches conversation', ()
 
     await act(async () => sendingA.reject(new Error('send A failed')));
     await followPanes();
-    expect(mocks.toastError).toHaveBeenCalledWith('send A failed');
+    expect(mocks.toastError).toHaveBeenCalledWith('workbench.chat.sendFailed');
     expect(attachedTo('session-A')).toBe(false);
     expect(composerText(textarea())).toBe(B_DRAFT);
     expect(container!.textContent).toContain('b-notes.pdf');
@@ -1213,7 +1300,7 @@ describe('a request still on its way when the teacher switches conversation', ()
       await type(textarea(), 'A new chat');
 
       await act(async () => sendingA.reject(new Error('send A failed')));
-      expect(mocks.toastError).toHaveBeenCalledWith('send A failed');
+      expect(mocks.toastError).toHaveBeenCalledWith('workbench.chat.sendFailed');
       expect(composerText(textarea())).toBe('A new chat');
       expect(container!.textContent).not.toContain('a-notes.pdf');
     });

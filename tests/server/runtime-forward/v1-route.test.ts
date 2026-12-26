@@ -66,7 +66,6 @@ afterAll(stop);
 beforeEach(() => {
   received.length = 0;
   respond = (_req, res) => json(res, 200, { generations: [] });
-  vi.stubEnv('OPENMAIC_RUNTIME_MODE', 'external');
   vi.stubEnv('OPENMAIC_RUNTIME_URL', `http://127.0.0.1:${port}`);
   vi.stubEnv('OPENMAIC_RUNTIME_SERVICE_KEY', SERVICE_KEY);
   vi.stubEnv('DATABASE_URL', undefined);
@@ -240,7 +239,7 @@ describe('what a browser can send to the Runtime', () => {
     expect(received).toHaveLength(1);
   });
 
-  it('no command from another site’s page', async () => {
+  it('no change from another site’s page, with or without a key', async () => {
     const form = await browser('/generations', {
       method: 'POST',
       headers: { 'content-type': 'text/plain', 'idempotency-key': 'k' },
@@ -250,11 +249,30 @@ describe('what a browser can send to the Runtime', () => {
     for (const site of ['cross-site', 'same-site', 'none']) {
       const response = await command(`/generations/${RUN}/cancel`, {}, { 'sec-fetch-site': site });
       expect(response.status).toBe(403);
+      const call = await browser('/speech', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'sec-fetch-site': site },
+        body: '{}',
+      });
+      expect(call.status).toBe(403);
     }
+    const textCall = await browser('/speech', {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: '{}',
+    });
+    expect(textCall.status).toBe(403);
     expect(received).toHaveLength(0);
     respond = (_req, res) => json(res, 202, {});
     const own = await command('/generations', {}, { 'sec-fetch-site': 'same-origin' });
     expect(own.status).toBe(202);
+    const ownCall = await browser('/speech', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+      body: '{}',
+    });
+    expect(ownCall.status).toBe(202);
+    expect(received.at(-1)!.headers).not.toHaveProperty('idempotency-key');
   });
 
   it('the bytes of a part as they are, up to its size, and nothing else of the request', async () => {
@@ -440,4 +458,42 @@ it('answers the generated SDK as the Runtime does', async () => {
   const error = await client.cancelGeneration({ id: RUN, idempotencyKey: 'k' }).catch((e) => e);
   expect(error).toBeInstanceOf(RuntimeApiError);
   expect(error).toMatchObject({ status: 409, code: 'RUN_STATE_CONFLICT', message: 'No' });
+});
+
+it('keeps project reads and commands behind the same-origin browser boundary', async () => {
+  const path = '/pbl-studies/' + BROWSER_ID + '/file?path=main.py';
+  const headers = { 'x-openmaic-sandbox': '1' };
+  const refused = await browser(path);
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toMatchObject({ error: { code: 'SANDBOX_CSRF' } });
+  expect(
+    (await browser(path, { headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status,
+  ).toBe(403);
+  expect(
+    (
+      await command(
+        '/pbl-studies',
+        { courseId: 'c', sceneId: 's' },
+        { ...headers, origin: 'https://other.example' },
+      )
+    ).status,
+  ).toBe(403);
+  expect(received).toHaveLength(0);
+  expect((await browser(path, { headers })).status).toBe(200);
+  expect(received[0]?.url).toBe('/v1' + path);
+});
+
+it('passes the checked page origin to application previews without the browser cookie', async () => {
+  const origin = 'http://web.example';
+  const response = await command(
+    '/pbl-studies/' + BROWSER_ID + '/application/frontend',
+    {},
+    {
+      'x-openmaic-sandbox': '1',
+      origin,
+    },
+  );
+  expect(response.status).toBe(200);
+  expect(received[0]?.headers.origin).toBe(origin);
+  expect(received[0]?.headers.cookie).toBeUndefined();
 });

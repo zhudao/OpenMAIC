@@ -1,3 +1,4 @@
+import { addressed, hidingConnections } from '@/lib/server/connection-text';
 import { retiredProviderFieldsResponse } from '@/lib/server/retired-provider-fields';
 import { Readable } from 'node:stream';
 import { NextRequest } from 'next/server';
@@ -19,9 +20,14 @@ import {
   SlotDisabledError,
   SlotUnassignedError,
 } from '@/lib/server/model-config/runtime';
+import { withRequestServiceCaller } from '@/lib/server/service-calls/request';
 const log = createLogger('Parse PDF');
 
-export async function POST(req: NextRequest) {
+export function POST(req: NextRequest) {
+  return withRequestServiceCaller(req, () => handle(req));
+}
+
+async function handle(req: NextRequest): Promise<Response> {
   let pdfFileName: string | undefined;
   let resolvedProviderId: string | undefined;
   try {
@@ -98,14 +104,17 @@ export async function POST(req: NextRequest) {
     const buffer = Buffer.from(arrayBuffer);
 
     // Route the existing PDF API through the document extraction boundary.
-    const artifact = await extractDocument({
-      buffer,
-      fileName: pdfFile.name,
-      fileSize: pdfFile.size,
-      mimeType: 'application/pdf',
-      // A closed page needs no answer.
-      config: { ...config, signal: req.signal },
-    });
+    const connections = service ? [addressed('document', service.providerId, service)] : [];
+    const artifact = await hidingConnections(connections, () =>
+      extractDocument({
+        buffer,
+        fileName: pdfFile.name,
+        fileSize: pdfFile.size,
+        mimeType: 'application/pdf',
+        // A closed page needs no answer.
+        config: { ...config, signal: req.signal },
+      }),
+    );
     const result = documentArtifactToParsedPdfContent(artifact);
 
     // Add file metadata

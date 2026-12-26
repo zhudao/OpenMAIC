@@ -4,8 +4,11 @@
  *
  * Reads are `GET`s. Every change is a command: its own `POST` with its own
  * body schema, an `Idempotency-Key` header, and the shared
- * {@link CommandReceipt} as its answer. The one other method is `PUT`, which
- * stores the bytes of its body where its path says, however often it is sent. A
+ * {@link CommandReceipt} as its answer. A `POST` without a key is a call: it asks
+ * a service for something, or changes what lies there or what the installation
+ * shares, and answers what came of it; repeated, it does so again. The one other
+ * method is `PUT`, which stores the bytes of its body where its path says,
+ * however often it is sent. A
  * resource's current state is read with its sequence number, from a snapshot or
  * a list; one whose changes are events of their own (`generations`, `sessions`)
  * has a resumable event stream too. The notification stream says only which
@@ -13,6 +16,8 @@
  */
 import { Type, type TObject, type TSchema } from 'typebox';
 
+import { accountOperations, accountSchemas } from './account-operations';
+import { pblWorkspaceOperations, pblWorkspaceSchemas } from './pbl-workspace';
 import { pblStudyOperations } from './pbl-operations';
 import {
   PblScene,
@@ -75,7 +80,9 @@ import {
 } from './schema/generations';
 import { ConnectionFile } from './schema/connection';
 import {
+  CopyCourseBody,
   CourseId,
+  CourseIssues,
   CourseList,
   CourseListItem,
   CourseScene,
@@ -110,6 +117,14 @@ import {
 } from './schema/materials';
 import { NotificationFrame, ResourceChanged } from './schema/notifications';
 import {
+  RegisterRenderBody,
+  RENDER_PART_BYTES,
+  RenderId,
+  RenderList,
+  RenderSnapshot,
+  RenderStatus,
+} from './schema/renders';
+import {
   AnswerSessionQuestionBody,
   CreateSessionBody,
   ListSessionsQuery,
@@ -121,6 +136,7 @@ import {
   SessionId,
   SessionList,
   SessionListItem,
+  SessionFailure,
   SessionQuestion,
   SessionSnapshot,
   SessionStatus,
@@ -178,12 +194,15 @@ export const namedSchemas = {
   CreateCourseBody,
   RenameCourseBody,
   MoveCourseBody,
+  CopyCourseBody,
+  CourseIssues,
   Folder,
   FolderList,
   FolderNameBody,
   SessionStatus,
   SessionListItem,
   SessionList,
+  SessionFailure,
   SessionQuestion,
   SessionSnapshot,
   SessionCourseRef,
@@ -207,9 +226,14 @@ export const namedSchemas = {
   MoveMaterialBody,
   MaterialFolder,
   MaterialFolderList,
+  RenderStatus,
+  RenderSnapshot,
+  RenderList,
+  RegisterRenderBody,
   ResourceChanged,
   NotificationFrame,
   ConnectionFile,
+  ...pblWorkspaceSchemas,
   PblScene,
   ProjectReference,
   SampleReference,
@@ -224,6 +248,7 @@ export const namedSchemas = {
   PblStudy,
   PblStudyFrame,
   PblStudyReceipt,
+  ...accountSchemas,
 } satisfies Record<string, TSchema>;
 
 export type OperationResponse =
@@ -259,6 +284,7 @@ const FolderParams = Type.Object({ id: FolderId });
 const SessionParams = Type.Object({ id: SessionId });
 const MaterialParams = Type.Object({ id: MaterialId });
 const MaterialFolderParams = Type.Object({ id: MaterialFolderId });
+const RenderParams = Type.Object({ id: RenderId });
 
 const AfterSeqQuery = Type.Object({
   afterSeq: Type.Optional(
@@ -299,6 +325,7 @@ const receipt = (description: string) =>
 
 export const operations = {
   ...pblStudyOperations,
+  ...pblWorkspaceOperations,
   getCapabilities: {
     method: 'GET',
     path: '/v1/capabilities',
@@ -597,6 +624,52 @@ export const operations = {
     response: receipt('Accepted'),
     errors: [400, 403, 404, 409, 503],
   },
+  copyCourse: {
+    method: 'POST',
+    path: '/v1/courses/{id}/copy',
+    tag: 'courses',
+    summary: 'Copy a course the owner can read into their library',
+    description:
+      'The receipt names the new course, which is private and in no folder. It has its own pages, agents and media; conversations, learning progress and materials are not copied. 409 COURSE_COPY_UNSUPPORTED for a course with projects, 409 COURSE_GENERATING, 429 COPY_LIMIT_REACHED, 507 ASSET_QUOTA_EXCEEDED.',
+    params: CourseParams,
+    body: CopyCourseBody,
+    maxBodyBytes: SMALL_BODY_BYTES,
+    command: true,
+    response: receipt('Accepted; the receipt names the new course'),
+    errors: [400, 403, 404, 409, 413, 429, 503, 507],
+  },
+  publishCourse: {
+    method: 'POST',
+    path: '/v1/courses/{id}/publish',
+    tag: 'courses',
+    summary: 'Make a course public',
+    description:
+      'Needs the `course:publish` role: 403 without it. An anonymous owner has to sign in first (401).',
+    params: CourseParams,
+    command: true,
+    response: receipt('Accepted'),
+    errors: [400, 403, 404, 409, 503],
+  },
+  unpublishCourse: {
+    method: 'POST',
+    path: '/v1/courses/{id}/unpublish',
+    tag: 'courses',
+    summary: 'Make a course private',
+    description: 'Refused as publishing is.',
+    params: CourseParams,
+    command: true,
+    response: receipt('Accepted'),
+    errors: [400, 403, 404, 409, 503],
+  },
+  getCourseIssues: {
+    method: 'GET',
+    path: '/v1/courses/{id}/issues',
+    tag: 'courses',
+    summary: 'What is wrong with a course as it is saved',
+    params: CourseParams,
+    response: { kind: 'json', status: 200, schema: CourseIssues, description: 'The problems' },
+    errors: [403, 404, 503],
+  },
   listFolders: {
     method: 'GET',
     path: '/v1/folders',
@@ -781,7 +854,7 @@ export const operations = {
     tag: 'materials',
     summary: 'Register a file to upload',
     description:
-      'The receipt names the new material, which counts towards the limits from now on. Then send the parts and complete it; its snapshot has the size of a part and the time the upload is given up. 413 INVALID_SIZE for a file larger than its type may be; 415 UNSUPPORTED_TYPE; 429 MATERIAL_QUOTA_EXCEEDED; 404 FOLDER_NOT_FOUND.',
+      'The receipt names the new material, which counts towards the limits from now on. Then send the parts and complete it; its snapshot has the size of a part and the time the upload is given up. 413 INVALID_SIZE for a file larger than its type may be; 415 UNSUPPORTED_TYPE; 429 MATERIAL_QUOTA_EXCEEDED; 404 FOLDER_NOT_FOUND. A host may refuse a file with a 4xx status and a code of its own, and `message` is then for the user. 500 UPLOAD_CHECK_FAILED when the host could not be asked. There is no material in either case, and the key can be used again.',
     body: RegisterMaterialBody,
     maxBodyBytes: SMALL_BODY_BYTES,
     command: true,
@@ -948,17 +1021,100 @@ export const operations = {
     response: receipt('Accepted'),
     errors: [400, 403, 404, 409, 503],
   },
+  listRenders: {
+    method: 'GET',
+    path: '/v1/renders',
+    tag: 'renders',
+    summary: 'Whether videos can be rendered, and the owner’s video exports',
+    description:
+      'All of them in one answer, without pages: one is removed 30 minutes after it ended.',
+    response: { kind: 'json', status: 200, schema: RenderList, description: 'The exports' },
+    errors: [],
+  },
+  registerRender: {
+    method: 'POST',
+    path: '/v1/renders',
+    tag: 'renders',
+    summary: 'Register a video export',
+    description:
+      'The archive is the project ZIP the classroom compiles. The receipt names the new export; send the parts and complete it. 501 RENDER_UNAVAILABLE where no render service is set up; 413 INVALID_SIZE for an archive that is too large; 429 RENDER_QUEUE_FULL; 429 ACTIVE_RENDER_LIMIT while the owner has as many unfinished exports as it may have. One whose upload is not complete does not stand in the way: it is cancelled to make room.',
+    body: RegisterRenderBody,
+    maxBodyBytes: SMALL_BODY_BYTES,
+    command: true,
+    response: receipt('Accepted; the receipt names the new export'),
+    errors: [400, 403, 409, 413, 429, 501, 503],
+  },
+  putRenderPart: {
+    method: 'PUT',
+    path: '/v1/renders/{id}/parts/{number}',
+    tag: 'renders',
+    summary: 'Send one part of the archive',
+    description:
+      'In order. Part `number`, from 1, holds the bytes from `(number - 1) * partBytes`. A part already received may be sent again, and changes nothing. 409 UPLOAD_INCOMPLETE while a part before it is missing; 400 INVALID_PART for a part the archive does not have, that has another size, or whose bytes are not those received before; 404 once the upload is complete or given up.',
+    params: Type.Object({
+      id: RenderId,
+      number: Type.String({ pattern: '^[1-9][0-9]{0,5}$' }),
+    }),
+    maxBodyBytes: RENDER_PART_BYTES,
+    response: { kind: 'json', status: 200, schema: RenderSnapshot, description: 'The export' },
+    errors: [400, 403, 404, 409, 413, 503],
+  },
+  completeRender: {
+    method: 'POST',
+    path: '/v1/renders/{id}/complete',
+    tag: 'renders',
+    summary: 'Complete the upload, and queue the export',
+    description: '409 UPLOAD_INCOMPLETE while parts are missing. 404 once it was given up.',
+    params: RenderParams,
+    command: true,
+    response: receipt('Accepted'),
+    errors: [400, 403, 404, 409, 503],
+  },
+  cancelRender: {
+    method: 'POST',
+    path: '/v1/renders/{id}/cancel',
+    tag: 'renders',
+    summary: 'Cancel an export, or give up its upload',
+    description: 'One that has ended stays as it is.',
+    params: RenderParams,
+    command: true,
+    response: receipt('Accepted'),
+    errors: [400, 403, 404, 409, 503],
+  },
+  getRenderSnapshot: {
+    method: 'GET',
+    path: '/v1/renders/{id}/snapshot',
+    tag: 'renders',
+    summary: 'The current state of a video export',
+    description:
+      'Every read and command answers 404 alike for an export that does not exist, has expired or is another owner’s.',
+    params: RenderParams,
+    response: { kind: 'json', status: 200, schema: RenderSnapshot, description: 'The snapshot' },
+    errors: [404],
+  },
+  getRenderContent: {
+    method: 'GET',
+    path: '/v1/renders/{id}/content',
+    tag: 'renders',
+    summary: 'The rendered video',
+    description:
+      'The whole MP4 as a download; there are no ranges. 404 unless the export has succeeded.',
+    params: RenderParams,
+    response: { kind: 'bytes', description: 'The video' },
+    errors: [404],
+  },
   streamNotifications: {
     method: 'GET',
     path: '/v1/notifications',
     tag: 'notifications',
     summary: 'Which resources of the owner changed, and their latest sequence numbers',
     description:
-      'Server-sent events, one stream per client. It names the owner’s generations, courses, folders, conversations, materials and material folders; ignore a type you do not know. Frames carry no resource content: follow a resource’s own events, or read its snapshot, for that. The backlog names every resource that changed after `afterSeq` once, at its latest change, and ends with one caught_up frame. Read your lists after that frame: what the owner had, other than generations, before it first opened this stream is not named until it changes. A deleted one is named once more; it is gone from the lists. A conversation is named when a field of its list entry changes, not for every event of its log. Courses the host adds to the library are never named. A cursor belongs to one owner; one past the owner’s newest starts from the beginning, with `from: 0` in the caught_up frame. The stream of an anonymous owner whose work was claimed into an account ends, and 403 OWNER_RETIRED answers whoever opens it again as that owner: do not retry it as the same one. 429 TOO_MANY_STREAMS, with `Retry-After`, when the owner already holds as many streams as the runtime allows.',
+      'Server-sent events, one stream per client. It names the owner’s generations, courses, folders, conversations, materials, material folders, profile, preferences, agents, skills, model settings and video exports; ignore a type you do not know. Frames carry no resource content: follow a resource’s own events, or read its snapshot, for that. The backlog names every resource that changed after `afterSeq` once, at its latest change, and ends with one caught_up frame. Read your lists after that frame: what the owner had, other than generations, before it first opened this stream is not named until it changes. A deleted one is named once more; it is gone from the lists. A conversation is named when a field of its list entry changes, not for every event of its log. Courses the host adds to the library are never named. A cursor belongs to one owner; one past the owner’s newest starts from the beginning, with `from: 0` in the caught_up frame. The stream of an anonymous owner whose work was claimed into an account ends, and 403 OWNER_RETIRED answers whoever opens it again as that owner: do not retry it as the same one. 429 TOO_MANY_STREAMS, with `Retry-After`, when the owner already holds as many streams as the runtime allows.',
     query: NotificationsQuery,
     response: { kind: 'sse', frame: NotificationFrame, description: 'The notification stream' },
     errors: [400, 403, 429],
   },
+  ...accountOperations,
 } as const satisfies Record<string, OperationDefinition>;
 
 export type OperationId = keyof typeof operations;

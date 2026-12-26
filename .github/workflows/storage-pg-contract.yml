@@ -126,6 +126,7 @@ jobs:
             tests/agent-runtime/session-commands.pg.test.ts \
             tests/agent-runtime/session-summary.pg.test.ts \
             tests/agent-runtime/prior-run-record.pg.test.ts \
+            tests/agent-runtime/stage-copy-route.pg.test.ts \
             tests/legacy-browser-import/import-routes.pg.test.ts \
             tests/server/classroom-persistence.pg.test.ts \
             tests/server/course-rename.pg.test.ts \
@@ -137,9 +138,12 @@ jobs:
             tests/kernel/server/generations.pg.test.ts \
             tests/kernel/server/materials.pg.test.ts \
             tests/kernel/server/notifications.pg.test.ts \
+            tests/kernel/server/pbl-studies.pg.test.ts \
+            tests/kernel/server/pbl-workspace.pg.test.ts \
             tests/kernel/server/session-run-wrapping.pg.test.ts \
             tests/kernel/server/session-turn-admission.pg.test.ts \
             tests/kernel/server/sessions.pg.test.ts \
+            tests/kernel/server/upload-admission.pg.test.ts \
             tests/server/render-queue.pg.test.ts \
             tests/server/material-extraction.pg.test.ts \
             tests/server/materials/uploads.pg.test.ts \

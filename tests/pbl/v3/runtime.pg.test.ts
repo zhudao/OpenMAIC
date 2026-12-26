@@ -21,6 +21,8 @@ import { ensureStageMetaSchema, claimStageMeta } from '@/lib/persistence/stage-m
 import { createOwnerBoundDocumentStore } from '@/lib/persistence/owner-bound-document-store';
 import { validateAppScene, validateAppStage } from '@/lib/document-store/validators';
 import { ensurePBLProjectSchema } from '@/lib/persistence/pbl-projects';
+import { callerScope } from '@/lib/server/service-calls/scope';
+import type { ServiceCaller } from '@/lib/server/service-calls/types';
 import { installProjectPackage } from '@/lib/server/pbl-v3/project-resolver';
 import {
   packageBuiltin,
@@ -38,9 +40,13 @@ import type { ModelMessage } from 'ai';
 import { PgAgentSessionStore, ensureAgentSessionSchema } from '@openmaic/storage/agent-session/pg';
 import { listAgentUserMessages } from '@/lib/server/agent-runtime/user-messages';
 import { visibleProductLabels } from '@/lib/server/pbl-v3/ui-labels';
+import { refuseCourseReads } from '../../helpers/course-access';
 // This file runs real PostgreSQL and local Python I/O. Explicit race/lock deadlines stay intact.
 vi.setConfig({ testTimeout: 15_000 });
 vi.mock('server-only', () => ({}));
+vi.mock('@/lib/server/courses/access', async (original) =>
+  (await import('../../helpers/course-access')).revocableCourseAccess(original),
+);
 const mocked = vi.hoisted(() => ({
   pool: undefined as unknown,
   agents: undefined as unknown,
@@ -133,7 +139,8 @@ vi.mock('@/lib/server/agent-runtime/store', () => ({
   withAgentSessionClaim: async <T>(operation: (store: PgAgentSessionStore) => Promise<T>) =>
     operation(mocked.agents as PgAgentSessionStore),
 }));
-vi.mock('@/lib/server/model-config/runtime', () => ({
+vi.mock('@/lib/server/model-config/runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/server/model-config/runtime')>()),
   assertWorkspaceModelsAuthorized: async () => {},
   backgroundWorkspaceId: async (owner: string) => owner,
 }));
@@ -355,7 +362,7 @@ vi.mock('@/lib/server/sandbox/providers/e2b-compatible', () => ({
 }));
 vi.mock('@/lib/server/agent-runtime/agent-driver-model', () => ({
   resolveAgentDriverModel: async () => ({
-    connection: { model: {} },
+    connection: { model: {}, resolution: { registryId: 'openai' } },
     // The large-reply replay fixtures below deliberately fit a 1M-window model.
     // Small-window compaction has separate boundary and projection regressions.
     piModel: {
@@ -408,11 +415,13 @@ import { runSession, startAgentRunner, type RunContext } from '@/lib/server/agen
 import { Session } from '@earendil-works/pi-agent-core';
 import { AgentSessionEntryStorage } from '@/lib/server/agent-runtime/entry-tree-storage';
 import { ensureOwnerMergeSchema } from '@/lib/persistence/owner-merges';
+import { ensureRuntimeCommandSchema, hashRequest } from '@/lib/persistence/runtime-commands';
 import { ensureSandboxEnvironmentSchema } from '@/lib/persistence/sandbox-environments';
 import {
   learningReport,
   learningEvidence,
   generateLearningReport,
+  recoverLearningReport,
 } from '@/lib/server/pbl-v3/report';
 import { installedProject } from '@/lib/server/pbl-v3/catalog';
 import * as catalog from '@/lib/server/pbl-v3/catalog';
@@ -437,6 +446,7 @@ import {
   readFiles,
   projectFor,
 } from '@/lib/server/pbl-v3/runtime';
+import { studySnapshot } from '@/lib/server/pbl-v3/event-stream';
 import { teachingRunnerConfig } from '@/lib/server/pbl-v3/runner-tools';
 import { writeBase } from '@/lib/server/pbl-v3/file-edit';
 import { baseSkill, stepSkill } from '@/lib/server/pbl-v3/base-skills';
@@ -2579,6 +2589,7 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
       const broken = await view();
       expect(broken.canResumeOpening).toBeFalsy();
       expect(broken.roleRun?.canRetry).toBe(true);
+      expect(studySnapshot(broken).view.actions).toContain('retry');
       expect(broken.actions).not.toContain('chat');
     });
     it.each(['kept', 'reverted', 'lost-session'] as const)(
@@ -3470,17 +3481,36 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
             ],
           });
           await expect(study.send('quiz', { answers })).rejects.toThrow('not available');
-          await study.send('next');
+          await ensureRuntimeCommandSchema(pool);
+          const row = await store.get(study.id, principal.ownerId);
+          await registerStudyCourse(row.stage_id);
+          await ageStudy(study.id);
+          await maintainStudy(store, study.id, principal.ownerId);
+          const expired = await learningView(principal, study.id, {
+            passive: true,
+            checkHealth: true,
+          });
+          expect(expired.environment?.state).toBe('destroyed');
+          const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+          await submitStudyAction(principal, study.id, {
+            id: randomUUID(),
+            type: 'next',
+            revision: expired.revision,
+          });
           const next = await learningView(principal, study.id);
+          expect(next.busy).toBe(false);
+          expect(studySnapshot(next).view.actions).toContain('prepare');
           expect(next.state.position).toMatchObject({ milestoneIndex: 1, stageIndex: 0 });
           expect(
             next.conversation?.some(
               (entry) => entry.speaker === 'mentor' && entry.quizClosingId && !entry.currentStage,
             ),
           ).toBe(true);
-          mocked.missing.add(next.environmentId!);
           await study.send('prepare');
           const restored = await store.get(study.id, principal.ownerId);
+          expect(studySnapshot(await learningView(principal, study.id)).view.actions).toContain(
+            'begin',
+          );
           expect(restored.environment_id).not.toBe(next.environmentId);
           expect(restored.state.position).toMatchObject({ milestoneIndex: 1, stageIndex: 0 });
           expect(restored.state.collected[milestone.id]?.quiz?.passed).toBe(true);
@@ -3833,6 +3863,7 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
       const coding = await learningView(principal, study.id);
       expect(coding.stage).toMatchObject({ kind: 'produce', writes: 'code' });
       expect(coding.needsOpening).toBe(true);
+      expect(studySnapshot(coding).view.actions).toContain('begin');
       expect(coding.actions).not.toContain('next');
     });
     it('opens a planning step whose plan was written in the continuation without further words', async () => {
@@ -4746,6 +4777,7 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
       const coding = await learningView(principal, study.id);
       expect(coding.stage).toMatchObject({ kind: 'produce', writes: 'code' });
       expect(coding.needsOpening).toBe(true);
+      expect(studySnapshot(coding).view.actions).toContain('begin');
       expect(coding.actions).not.toContain('next');
       expect(
         (await store.roles(study.id)).find((binding) => binding.role === 'coder')?.stage_key,
@@ -6514,6 +6546,296 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
     },
   );
 
+  async function registerStudyCourse(stageId: string) {
+    const documents = new PgDocumentStore<
+      import('@/lib/types/stage').Scene,
+      import('@/lib/types/stage').Stage
+    >(pool, { withTransaction: (fn) => store.transaction(fn) });
+    await documents.saveDocument({
+      stage: { id: stageId, name: 'Programming project', createdAt: 1, updatedAt: 1 },
+      scenes: [],
+    });
+    await claimStageMeta(pool, stageId, principal.ownerId);
+  }
+
+  async function completedStudyWithoutSandbox() {
+    const { id } = await unpreparedStudy();
+    const row = await store.get(id, principal.ownerId);
+    await registerStudyCourse(row.stage_id);
+    row.state.status = 'completed';
+    return store.transaction((db) => store.commit(db, row, { state: row.state, events: [] }));
+  }
+
+  it('settles an admitted evaluation interrupted before sandbox dispatch without retrying it', async () => {
+    const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+    await ensureRuntimeCommandSchema(pool);
+    const study = await freshStudy();
+    releaseStudyEnvironments(study.id);
+    await advanceTo(study.id, 4);
+    const before = await store.get(study.id, principal.ownerId);
+    await registerStudyCourse(before.stage_id);
+    const request = { type: 'evaluate', id: randomUUID(), revision: before.revision };
+    const dispatch = vi
+      .spyOn(SandboxService.prototype, 'startCommand')
+      .mockRejectedValueOnce(new Error('Interrupted before dispatch'));
+    onTestFinished(() => dispatch.mockRestore());
+    const submit = () => submitStudyAction(principal, study.id, request);
+    const { receipt } = await submit();
+    expect(receipt).toMatchObject({ id: study.id, duplicate: false });
+    expect((await store.get(study.id, principal.ownerId)).evaluation?.id).toBe(request.id);
+    expect(
+      (
+        await pool.query('SELECT 1 FROM sandbox_commands WHERE environment_id=$1 AND id=$2', [
+          before.environment_id,
+          request.id,
+        ])
+      ).rowCount,
+    ).toBe(0);
+
+    await maintainLearningEnvironments();
+    const after = await store.get(study.id, principal.ownerId);
+    expect(after.evaluation).toBeNull();
+    expect(after.state.position).toEqual(before.state.position);
+    expect(after.state.collected.greeting?.tests).toMatchObject({
+      id: request.id,
+      status: 'error',
+      failureKind: 'infrastructure',
+    });
+    expect((await submit()).receipt).toEqual({ ...receipt, duplicate: true });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect((await store.get(study.id, principal.ownerId)).state).toEqual(after.state);
+  });
+
+  it.each(['compile', 'evaluate'])(
+    'collects %s without a client before the next ordinary maintenance tick',
+    async (type) => {
+      const { startLearningLifecycle } = await import('@/lib/server/pbl-v3/lifecycle-schedule');
+      const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+      await ensureRuntimeCommandSchema(pool);
+      const lab = installedProject({ id: 'greeting-python-lab', version: '1.1.0' });
+      const fresh = await freshStudy(type === 'compile' ? lab : project);
+      releaseStudyEnvironments(fresh.id);
+      if (type === 'compile') {
+        const row = await store.get(fresh.id, principal.ownerId);
+        const index = lab.definition.milestones[0]!.stages.findIndex(
+          (stage) => stage.kind === 'produce' && stage.writes === 'code',
+        );
+        row.state.position.stageIndex = row.state.milestones[0]!.stageIndex = index;
+        await store.transaction((db) => store.commit(db, row, { state: row.state, events: [] }));
+      } else await advanceTo(fresh.id, 4);
+      const before = await store.get(fresh.id, principal.ownerId);
+      await registerStudyCourse(before.stage_id);
+      await pool.query(
+        "UPDATE sandbox_environments SET maintenance_checked_at=clock_timestamp() WHERE state<>'destroyed'",
+      );
+      const request = { type, id: randomUUID(), revision: before.revision };
+      const running = {
+        id: request.id,
+        state: 'running' as const,
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        truncated: false,
+      };
+      // A regular pass can claim the new execution while dispatch still
+      // holds both locks. Lose its response before the worker sees it running.
+      const read = vi
+        .spyOn(E2BCompatibleSandboxProvider.prototype, 'readCommand')
+        .mockImplementationOnce(async () => {
+          await schedule.runNow();
+          throw new Error('Interrupted after dispatch');
+        })
+        .mockResolvedValueOnce(running);
+      const schedule = startLearningLifecycle()!;
+      try {
+        const { receipt } = await submitStudyAction(principal, fresh.id, request);
+        expect(receipt).toMatchObject({ id: fresh.id, duplicate: false });
+        const renewed = () => mocked.renewals.filter((id) => id === before.environment_id).length;
+        const initialRenewals = renewed();
+        await vi.waitFor(
+          async () => {
+            expect((await store.get(fresh.id, principal.ownerId)).evaluation).toBeNull();
+          },
+          { timeout: 8_000 },
+        );
+        const after = await store.get(fresh.id, principal.ownerId);
+        expect(after.state.position).toEqual(before.state.position);
+        expect(renewed() - initialRenewals).toBeLessThanOrEqual(1);
+        expect((await submitStudyAction(principal, fresh.id, request)).receipt).toEqual({
+          ...receipt,
+          duplicate: true,
+        });
+        if (type === 'evaluate')
+          expect(after.state.collected.greeting?.tests).toMatchObject({
+            id: request.id,
+            status: 'passed',
+          });
+        else {
+          const { rows } = await pool.query(
+            'SELECT result FROM pbl_v3_commands WHERE study_id=$1 AND id=$2',
+            [fresh.id, `build:${request.id}`],
+          );
+          expect(rows[0].result.passed).toBe(true);
+        }
+      } finally {
+        await schedule.stop();
+        read.mockRestore();
+      }
+    },
+    15_000,
+  );
+
+  it('collects two finished tests on the next shared wake with one maintenance slot', async () => {
+    const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+    await ensureRuntimeCommandSchema(pool);
+    const ids: string[] = [];
+    const before = pool.options.max;
+    pool.options.max = 10; // Default pool: one maintenance slot, one interactive slot.
+    onTestFinished(() => {
+      pool.options.max = before;
+      return releasePreparationFixtures(ids);
+    });
+    await pool.query(
+      "UPDATE sandbox_environments SET maintenance_checked_at=clock_timestamp() WHERE state<>'destroyed'",
+    );
+    for (let i = 0; i < 2; i++) {
+      const { id } = await freshStudy();
+      ids.push(id);
+      await advanceTo(id, 4);
+      const row = await store.get(id, principal.ownerId);
+      await registerStudyCourse(row.stage_id);
+      await expect(
+        submitStudyAction(principal, id, {
+          type: 'evaluate',
+          id: randomUUID(),
+          revision: row.revision,
+        }),
+      ).resolves.toMatchObject({ result: { state: 'exited' } });
+    }
+    const wake = vi.fn();
+    const scan = createLearningLifecyclePass(maintainStudy, undefined, wake);
+    // An unrelated learner operation occupies the first pass. The next one
+    // should drain both results without waiting for the ordinary timer.
+    await store.exclusive(randomUUID(), () => scan(true));
+    expect(wake).toHaveBeenCalledOnce();
+    await scan(true);
+    for (const id of ids) {
+      const row = await store.get(id, principal.ownerId);
+      expect(row.evaluation).toBeNull();
+      expect(row.state.collected.greeting?.tests?.status).toBe('passed');
+    }
+    expect(wake).toHaveBeenCalledOnce();
+  });
+
+  it('archives a withdrawn idle workspace without grading its pending test on a fast pass', async () => {
+    const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+    await ensureRuntimeCommandSchema(pool);
+    const { id } = await freshStudy();
+    onTestFinished(() => releasePreparationFixtures([id]));
+    await advanceTo(id, 4);
+    const row = await store.get(id, principal.ownerId);
+    await registerStudyCourse(row.stage_id);
+    await submitStudyAction(principal, id, {
+      type: 'evaluate',
+      id: randomUUID(),
+      revision: row.revision,
+    });
+    const submitted = await store.get(id, principal.ownerId);
+    await pool.query(
+      "UPDATE stage_meta SET owner_id='other-author', deleted_at=now() WHERE stage_id=$1",
+      [row.stage_id],
+    );
+    await ageStudy(id);
+    const service = await SandboxService.forOwner(principal);
+    await createLearningLifecyclePass()(true);
+    expect((await service.get(row.environment_id!)).state).toBe('destroyed');
+    expect(await service.checkpoint(row.environment_id!)).not.toBeNull();
+    const saved = await pool.query('SELECT state,revision FROM pbl_v3_studies WHERE id=$1', [id]);
+    expect(saved.rows[0]).toEqual({ state: submitted.state, revision: submitted.revision });
+  });
+
+  it('recovers one expired report from its saved input without a sandbox or client', async () => {
+    const row = await completedStudyWithoutSandbox();
+    expect(row.environment_id).toBeNull();
+    let caller: ServiceCaller | undefined;
+    mocked.reportAnalysis.mockReset().mockImplementation(async () => {
+      caller = callerScope()?.caller;
+      return { findings: [], omitted: false };
+    });
+    const signal = new AbortController().signal;
+    // Drop the scheduled callback as if the process stopped after committing the claim.
+    await generateLearningReport(principal, row.id, signal, () => {});
+    await recoverLearningReport();
+    expect(mocked.reportAnalysis).not.toHaveBeenCalled();
+    const {
+      rows: [saved],
+    } = await pool.query(
+      "UPDATE pbl_v3_reports SET updated_at=now()-interval '3 minutes' WHERE study_id=$1 RETURNING document",
+      [row.id],
+    );
+    expect((await learningReport(principal, row.id)).analysis?.status).toBe('generating');
+    expect(mocked.reportAnalysis).not.toHaveBeenCalled();
+    await Promise.all([recoverLearningReport(), recoverLearningReport()]);
+    await recoverLearningReport();
+    expect(mocked.reportAnalysis).toHaveBeenCalledOnce();
+    expect(mocked.reportAnalysis.mock.calls[0][1]).toEqual(saved.document);
+    expect(caller).toEqual({ ownerId: principal.ownerId, courseId: row.stage_id });
+    expect((await learningReport(principal, row.id)).analysis?.status).toBe('ready');
+  });
+
+  it('replays the report receipt after failure and requires a new key for another attempt', async () => {
+    const { pblReportHandlers } = await import('@/runtime/handlers/pbl-report');
+    await ensureRuntimeCommandSchema(pool);
+    const row = await completedStudyWithoutSandbox();
+    mocked.reportAnalysis
+      .mockReset()
+      .mockRejectedValueOnce(new Error('Unavailable'))
+      .mockResolvedValueOnce({ findings: [], omitted: false });
+    const key = randomUUID();
+    const context = {
+      caller: { principal, channel: 'local' as const },
+      params: { id: row.id },
+      signal: new AbortController().signal,
+      body: undefined,
+      query: undefined,
+      headers: {},
+      afterSeq: 0,
+    };
+    const submit = (idempotencyKey: string) =>
+      pblReportHandlers.requestPblReport({ ...context, idempotencyKey });
+    const read = () => pblReportHandlers.getPblReport({ ...context, idempotencyKey: undefined });
+    expect(await read()).toMatchObject({
+      status: 200,
+      body: { studyId: row.id, analysis: { status: 'not_generated' } },
+    });
+    expect(mocked.reportAnalysis).not.toHaveBeenCalled();
+    const receipt = {
+      resource: { type: 'pbl_study', id: row.id },
+      seq: row.revision,
+      idempotencyKey: key,
+    };
+    expect(await submit(key)).toEqual({
+      kind: 'json',
+      status: 202,
+      body: { ...receipt, duplicate: false },
+    });
+    const status = async () => (await learningReport(principal, row.id)).analysis?.status;
+    await vi.waitFor(async () => expect(await status()).toBe('failed'));
+    expect(await submit(key)).toEqual({
+      kind: 'json',
+      status: 202,
+      body: { ...receipt, duplicate: true },
+    });
+    await recoverLearningReport();
+    expect(mocked.reportAnalysis).toHaveBeenCalledOnce();
+    await submit(randomUUID());
+    await vi.waitFor(async () => expect(await status()).toBe('ready'));
+    await pool.query('UPDATE stage_meta SET deleted_at=now() WHERE stage_id=$1', [row.stage_id]);
+    expect(await read()).toMatchObject({ status: 404 });
+    expect(await submit(key)).toMatchObject({ status: 404 });
+    expect(mocked.reportAnalysis).toHaveBeenCalledTimes(2);
+  });
+
   it('acknowledges a durable report claim before analysis and survives browser cancellation', async () => {
     const study = await unpreparedStudy();
     await pool.query(
@@ -6585,6 +6907,10 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
         throw new Error('Scheduler unavailable');
       }),
     ).rejects.toThrow('Scheduler unavailable');
+    const saved = await pool.query('SELECT document FROM pbl_v3_reports WHERE study_id=$1', [
+      study.id,
+    ]);
+    expect(saved.rows).toEqual([{ document: null }]);
     expect((await learningReport(principal, study.id)).analysis).toMatchObject({
       status: 'failed',
       canRetry: true,
@@ -9545,6 +9871,57 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
     expect(await service.readText(row.environment_id!, path)).toBe('Another writer');
     expect((await store.get(study.id, principal.ownerId)).revision).toBe(revision);
   });
+  it.each(['original', 'saved', 'newer'])(
+    'retries an interrupted Runtime save with the %s file on disk',
+    async (version) => {
+      const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+      await ensureRuntimeCommandSchema(pool);
+      const { id } = await freshStudy();
+      releaseStudyEnvironments(id);
+      await advanceTo(id, 3);
+      const row = await store.get(id, principal.ownerId);
+      await registerStudyCourse(row.stage_id);
+      const service = await SandboxService.forOwner(principal);
+      const path = 'greeting.py';
+      const read = () => service.readText(row.environment_id!, path);
+      const original = await read();
+      const request = {
+        id: randomUUID(),
+        type: 'save',
+        revision: row.revision,
+        path,
+        text: 'Learner edit',
+        expectedHash: digest(original),
+      };
+      const submit = () => submitStudyAction(principal, id, request);
+      mocked.rejectWrite = version === 'original';
+      mocked.loseWriteAck = !mocked.rejectWrite;
+      try {
+        await expect(submit()).rejects.toThrow(
+          mocked.rejectWrite ? 'Write refused' : 'Write acknowledgement lost',
+        );
+        expect(await read()).toBe(mocked.rejectWrite ? original : request.text);
+        if (version === 'newer') {
+          await writeFile(join(mocked.root, row.environment_id!, path), 'A later edit');
+          await expect(submit()).rejects.toMatchObject({ reason: 'WORKSPACE_FILE_CONFLICT' });
+          expect(await read()).toBe('A later edit');
+          return;
+        }
+        // Leave acknowledgement loss enabled so a second write would fail the retry.
+        mocked.rejectWrite = false;
+        const { receipt } = await submit();
+        expect(await read()).toBe(request.text);
+        expect((await submit()).receipt).toEqual({ ...receipt, duplicate: true });
+        expect((await store.get(id, principal.ownerId)).revision).toBe(receipt.seq);
+        expect(await recordedEdits(id, 3)).toEqual([
+          { actor: 'learner', path, text: request.text },
+        ]);
+      } finally {
+        mocked.rejectWrite = false;
+        mocked.loseWriteAck = false;
+      }
+    },
+  );
   it('invalidates stored evidence before an ambiguous learner edit without losing the written content', async () => {
     const study = await freshStudy();
     // Plan and code accepted, standing at the tests.
@@ -10357,6 +10734,10 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
     const expired = await learningView(principal, study.id);
     expect(expired.environment).toEqual({ state: 'destroyed', ready: false });
     expect(expired.evaluation?.state).toBe('unavailable');
+    const snapshot = studySnapshot(
+      await learningView(principal, study.id, { passive: true, checkHealth: true }),
+    );
+    expect(snapshot.view.actions).toContain('prepare');
     expect(expired.id).toBe(study.id);
     const creates = mocked.creates.length;
     mocked.failImport = true;
@@ -10691,6 +11072,7 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
     }
     expect(view.environment).toEqual({ state: 'running', ready: true });
     expect(view.evaluation?.state).toBe('unavailable');
+    expect(studySnapshot(view).view.actions).not.toContain('prepare');
     // Unknown execution state is not permission to edit concurrently with a possible writer.
     expect((await workbenchView(principal, study.id)).canEdit).toBe(false);
     await study.send('collect');
@@ -11204,9 +11586,9 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
       expect((await learningView(principal, reopened.id, { passive: true })).roleVoices).toEqual(
         java ? undefined : { mentor: mentorVoice, coder: coderVoice },
       );
-      await expect(
-        openStudy({ ...principal, ownerId: 'foreign-owner' }, stageId, 'scene'),
-      ).rejects.toMatchObject({ status: 404 });
+      // Someone else with the link starts a study of their own.
+      const other = await openStudy({ ...principal, ownerId: 'foreign-owner' }, stageId, 'scene');
+      expect(other.id).not.toBe(created.id);
       await documents.deleteScene(stageId, 'scene');
       expect((await openStudy(principal, stageId, 'scene')).id).toBe(created.id);
       const lookup = vi.spyOn(catalog, 'installedProject');
@@ -11499,6 +11881,324 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
     },
     120000,
   );
+  describe('study continuity across commands and worker handoff', () => {
+    async function discussion() {
+      await ensureRuntimeCommandSchema(pool);
+      const { id } = await freshStudy(fourStageStudyProject(project));
+      onTestFinished(() => releasePreparationFixtures([id]));
+      const row = await store.get(id, principal.ownerId);
+      await registerStudyCourse(row.stage_id);
+      await enterStep(id, [textResponse('Choose a greeting format.')]);
+      const { revision } = await learningView(principal, id);
+      const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+      const submit = (command: { type: string; id: string; chosen?: string }) =>
+        submitStudyAction(principal, id, { ...command, revision });
+      const decision = {
+        id: randomUUID(),
+        type: 'decide',
+        decisionId: 'format',
+        chosen: 'format',
+        rationale: 'Readable.',
+      };
+      return { id, submit, decision, revision };
+    }
+
+    it('refuses a previously rejected next after the decision changes progress', async () => {
+      const { id, submit, decision, revision } = await discussion();
+      const next = { id: randomUUID(), type: 'next' };
+      await expect(submit(next)).rejects.toMatchObject({ status: 409 });
+      const row = await store.get(id, principal.ownerId);
+      const recorded = await pool.query(
+        'SELECT 1 FROM pbl_v3_commands WHERE study_id=$1 AND id=$2',
+        [id, next.id],
+      );
+      expect(recorded.rows).toHaveLength(0);
+      await submit(decision);
+      const updated = await learningView(principal, id);
+      expect(updated.revision).toBeGreaterThan(revision);
+      await expect(submit({ ...next, id: randomUUID() })).rejects.toMatchObject({
+        reason: 'PROGRESS_CHANGED',
+      });
+      await expect(submit(next)).rejects.toMatchObject({ reason: 'PROGRESS_CHANGED' });
+      // Older servers could leave a row behind before validating the action.
+      await pool.query(
+        'INSERT INTO pbl_v3_commands(study_id,id,hash,result,stage_key) VALUES($1,$2,$3,NULL,$4)',
+        [id, next.id, hashRequest({ ...next, revision }), stageKey(row)],
+      );
+      await expect(submit(next)).rejects.toMatchObject({ reason: 'PROGRESS_CHANGED' });
+      expect(await learningView(principal, id)).toMatchObject({
+        revision: updated.revision,
+        busy: false,
+        state: { position: updated.state.position },
+      });
+    });
+
+    it('lets a learner correct a refused decision with the unused key', async () => {
+      const { submit, decision } = await discussion();
+      await expect(submit({ ...decision, chosen: 'nonexistent' })).rejects.toMatchObject({
+        status: 400,
+      });
+      await expect(submit(decision)).resolves.toMatchObject({ receipt: { duplicate: false } });
+      await expect(submit(decision)).resolves.toMatchObject({ receipt: { duplicate: true } });
+    });
+
+    it('replays the alreadyStarted result of an accepted no-op', async () => {
+      const { submit } = await discussion();
+      const begin = { id: randomUUID(), type: 'begin' };
+      const first = await submit(begin);
+      expect(first.result).toEqual({ alreadyStarted: true });
+      expect(await submit(begin)).toMatchObject({
+        receipt: { ...first.receipt, duplicate: true },
+        result: first.result,
+      });
+    });
+
+    async function share(id: string, durable = false) {
+      await ensureRuntimeCommandSchema(pool);
+      const row = await store.get(id, principal.ownerId);
+      await registerStudyCourse(row.stage_id);
+      await pool.query("UPDATE stage_meta SET owner_id='other-author' WHERE stage_id=$1", [
+        row.stage_id,
+      ]);
+      onTestFinished(() => refuseCourseReads());
+      refuseCourseReads(
+        (ownerId, assurance) =>
+          ownerId === principal.ownerId && !durable && assurance !== 'verified',
+      );
+      const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+      const learner = await LearningStore.open(principal);
+      const get = () => learner.get(id, principal.ownerId);
+      const submit = async (type: string, fields = {}) =>
+        submitStudyAction(principal, id, {
+          id: randomUUID(),
+          type,
+          revision: (await get()).revision,
+          ...fields,
+        });
+      return {
+        get,
+        submit,
+        grantWorkerAccess: () => {
+          durable = true;
+        },
+        revokeWorkerAccess: () => {
+          durable = false;
+        },
+      };
+    }
+
+    async function sharedReport() {
+      const { id } = await unpreparedStudy();
+      await pool.query(
+        "UPDATE pbl_v3_studies SET state=jsonb_set(state,'{status}','\"completed\"') WHERE id=$1",
+        [id],
+      );
+      mocked.reportAnalysis.mockReset().mockResolvedValue({ findings: [], omitted: false });
+      return { id, ...(await share(id)) };
+    }
+
+    it('requires worker access for new report analysis but not reads or replays', async () => {
+      const { requestLearningReport } = await import('@/lib/server/pbl-v3/report');
+      const { id, grantWorkerAccess, revokeWorkerAccess } = await sharedReport();
+      const key = randomUUID();
+      const submit = (requestId = key) =>
+        requestLearningReport(principal, id, requestId, new AbortController().signal);
+      const read = async () => (await learningReport(principal, id)).analysis?.status;
+      await expect(submit()).rejects.toMatchObject({
+        status: 403,
+        code: 'PBL_BACKGROUND_ACCESS_REQUIRED',
+      });
+      expect(await read()).toBe('not_generated');
+      expect(mocked.reportAnalysis).not.toHaveBeenCalled();
+      grantWorkerAccess();
+      expect((await submit()).receipt.duplicate).toBe(false);
+      await vi.waitFor(async () => expect(await read()).toBe('ready'));
+      revokeWorkerAccess();
+      expect(await read()).toBe('ready');
+      expect((await submit()).receipt.duplicate).toBe(true);
+      expect((await submit(randomUUID())).report?.analysis?.status).toBe('ready');
+      expect(mocked.reportAnalysis).toHaveBeenCalledOnce();
+    });
+
+    it.each([true, false])(
+      'rechecks the shared course before recovering a report (worker access retained %s)',
+      async (retained) => {
+        const { id, grantWorkerAccess, revokeWorkerAccess } = await sharedReport();
+        grantWorkerAccess();
+        await generateLearningReport(principal, id, new AbortController().signal, () => {});
+        if (!retained) revokeWorkerAccess();
+        await pool.query(
+          "UPDATE pbl_v3_reports SET updated_at=now()-interval '3 minutes' WHERE study_id=$1",
+          [id],
+        );
+        await recoverLearningReport();
+        expect(mocked.reportAnalysis).toHaveBeenCalledTimes(retained ? 1 : 0);
+        expect((await learningReport(principal, id)).analysis?.status).toBe(
+          retained ? 'ready' : 'failed',
+        );
+      },
+    );
+
+    it('keeps the signed-in subscription and requires a worker grant before accepting an opening', async () => {
+      const { id } = await unpreparedStudy(fourStageStudyProject(project));
+      onTestFinished(() => releasePreparationFixtures([id]));
+      const { get, submit, grantWorkerAccess } = await share(id);
+      await submit('prepare');
+      expect((await learningView(principal, id)).environment?.ready).toBe(true);
+      const { learningFrames } = await import('@/lib/server/pbl-v3/event-stream');
+      const controller = new AbortController();
+      const stream = learningFrames(principal, id, controller.signal);
+      try {
+        expect((await stream.next()).value?.frame.type).toBe('snapshot');
+      } finally {
+        controller.abort();
+        await stream.return(undefined);
+      }
+      const request = { id: randomUUID() };
+      await expect(submit('begin', request)).rejects.toMatchObject({
+        status: 403,
+        code: 'PBL_BACKGROUND_ACCESS_REQUIRED',
+      });
+      expect(await store.roles(id)).toHaveLength(0);
+      grantWorkerAccess();
+      const { result, receipt } = await submit('begin', request);
+      expect(receipt.duplicate).toBe(false);
+      const turn = await runTurn((result as { sessionId: string }).sessionId, [
+        textResponse('Choose a greeting format.'),
+      ]);
+      expect((await get()).id).toBe(id);
+      expect(turn.session.status).toBe('succeeded');
+    });
+
+    it('reads shared reports as the learner and checks worker access only for a new analysis', async () => {
+      const { id } = await unpreparedStudy();
+      await pool.query(
+        "UPDATE pbl_v3_studies SET state=jsonb_set(state,'{status}','\"completed\"') WHERE id=$1",
+        [id],
+      );
+      const { grantWorkerAccess, revokeWorkerAccess } = await share(id);
+      mocked.reportAnalysis.mockReset().mockResolvedValue({ findings: [], omitted: false });
+      const schedule = vi.fn<(work: () => Promise<void>) => void>();
+      const submit = () =>
+        generateLearningReport(principal, id, new AbortController().signal, schedule);
+      const read = async () => (await learningReport(principal, id)).analysis?.status;
+
+      expect(await read()).toBe('not_generated');
+      await expect(submit()).rejects.toMatchObject({
+        status: 403,
+        code: 'PBL_BACKGROUND_ACCESS_REQUIRED',
+      });
+      expect(schedule).not.toHaveBeenCalled();
+      expect(await read()).toBe('not_generated');
+
+      grantWorkerAccess();
+      expect((await submit()).analysis?.status).toBe('generating');
+      await schedule.mock.calls[0]![0]();
+      revokeWorkerAccess();
+      expect(await read()).toBe('ready');
+      expect((await submit()).analysis?.status).toBe('ready');
+      expect(schedule).toHaveBeenCalledOnce();
+      expect(mocked.reportAnalysis).toHaveBeenCalledOnce();
+    });
+
+    it('rejects a test before dispatch without a worker grant, then collects it while authorized', async () => {
+      const { id } = await freshStudy();
+      onTestFinished(() => releasePreparationFixtures([id]));
+      await advanceTo(id, 4);
+      const { get, submit, grantWorkerAccess } = await share(id);
+      const request = { id: randomUUID() };
+      await expect(submit('evaluate', request)).rejects.toMatchObject({
+        status: 403,
+        code: 'PBL_BACKGROUND_ACCESS_REQUIRED',
+      });
+      expect((await get()).evaluation).toBeNull();
+      grantWorkerAccess();
+      await expect(submit('evaluate', request)).resolves.toMatchObject({
+        result: { state: 'exited' },
+      });
+      await maintainStudy(store, id, principal.ownerId);
+      await maintainStudy(store, id, principal.ownerId);
+      expect(await get()).toMatchObject({
+        evaluation: null,
+        state: { collected: { greeting: { tests: { status: 'passed' } } } },
+      });
+    });
+
+    it.each([false, true])(
+      'restores the last saved edit after idle release (stored identity allowed %s)',
+      async (durable) => {
+        const { id, send } = await freshStudy();
+        onTestFinished(() => releasePreparationFixtures([id]));
+        await advanceTo(id, 3);
+        await enterStep(id, [
+          toolResponse([await writeCall(id, 'greeting.py', GREETING_CODE)]),
+          textResponse('Code prepared.'),
+        ]);
+        await send('checkpoint');
+        const { get, submit } = await share(id, durable);
+        const service = await SandboxService.forOwner(principal);
+        const env = (await get()).environment_id!;
+        const text = await service.readText(env, 'greeting.py');
+        const edited = text + '\n# learner edit\n';
+        await submit('save', { path: 'greeting.py', text: edited, expectedHash: digest(text) });
+        expect(await service.readText(env, 'greeting.py')).toBe(edited);
+        await ageStudy(id);
+        await maintainStudy(store, id, principal.ownerId);
+        expect((await service.get(env)).state).toBe('destroyed');
+        if (!durable)
+          await expect(store.get(id, principal.ownerId)).rejects.toMatchObject({ status: 404 });
+        await submit('prepare');
+        expect(await service.readText((await get()).environment_id!, 'greeting.py')).toBe(edited);
+      },
+    );
+  });
+
+  it('queues the confirmed next opening once before the client reconnects', async () => {
+    const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+    await ensureRuntimeCommandSchema(pool);
+    const { id } = await freshTeachingStudy();
+    releaseStudyEnvironments(id);
+    const before = await store.get(id, principal.ownerId);
+    await registerStudyCourse(before.stage_id);
+    const request = {
+      type: 'next',
+      id: randomUUID(),
+      revision: before.revision,
+      uiLocale: 'en-US',
+    };
+    const submit = () => submitStudyAction(principal, id, request);
+    const { receipt } = await submit();
+    expect((await submit()).receipt).toEqual({ ...receipt, duplicate: true });
+    const next = await store.get(id, principal.ownerId);
+    expect(next.state.position.stageIndex).toBe(before.state.position.stageIndex + 1);
+    const pending = await pool.query(
+      `SELECT e.data FROM pbl_v3_roles r JOIN agent_sessions a ON a.id=r.session_id
+       JOIN agent_session_events e ON e.session_id=a.id
+       WHERE r.study_id=$1 AND a.status='queued' AND e.type='user_message'
+       AND e.data->>'pblOpening'='true' AND e.seq > COALESCE(a.delivered_user_message_seq,0)`,
+      [id],
+    );
+    expect(pending.rows).toHaveLength(1);
+    expect(pending.rows[0].data.pblUiLocale).toBe('en-US');
+  });
+
+  it('releases an idle shared workspace after access is withdrawn without changing the study', async () => {
+    const { id } = await freshStudy();
+    const row = await store.get(id, principal.ownerId);
+    await registerStudyCourse(row.stage_id);
+    await pool.query(
+      "UPDATE stage_meta SET owner_id='other-author', deleted_at=now() WHERE stage_id=$1",
+      [row.stage_id],
+    );
+    await expect(store.get(id, principal.ownerId)).rejects.toMatchObject({ code: 'PBL_NOT_FOUND' });
+    await ageStudy(id);
+    await maintainStudy(store, id, principal.ownerId);
+    const service = await SandboxService.forOwner(principal);
+    expect(await service.get(row.environment_id!)).toMatchObject({ state: 'destroyed' });
+    const saved = await pool.query('SELECT state,revision FROM pbl_v3_studies WHERE id=$1', [id]);
+    expect(saved.rows[0]).toEqual({ state: row.state, revision: row.revision });
+  });
+
   // Beyond the idle timeout and its retention grace, independent of the configured defaults.
   async function ageStudy(id: string) {
     await pool.query(
@@ -12797,6 +13497,35 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
     expect(visited.toSorted()).toEqual(environments.toSorted());
     await scan();
     expect(visited).toHaveLength(105);
+  });
+
+  it('collects a pending execution on an already scheduled wake without polling unrelated work', async () => {
+    const [pending, unrelated] = await maintenanceEnvironments(2);
+    await pool.query(
+      "UPDATE pbl_v3_studies SET evaluation=jsonb_build_object('id', id) WHERE environment_id=ANY($1::text[])",
+      [[pending, unrelated]],
+    );
+    await pool.query(
+      'UPDATE sandbox_environments SET maintenance_checked_at=clock_timestamp() WHERE id=$1',
+      [unrelated],
+    );
+    const seen: string[] = [];
+    const wake = vi.fn();
+    const scan = createLearningLifecyclePass(
+      async (_store, _id, _owner, environment) => {
+        seen.push(environment!);
+        if (seen.length === 1) return 'execution-pending';
+      },
+      undefined,
+      wake,
+    );
+    await scan(true);
+    expect(wake).toHaveBeenCalledOnce();
+    // Another dispatch may already have scheduled the next pass. It can
+    // arrive immediately after this worker observed a running command.
+    await scan(true);
+    await scan(true);
+    expect(seen).toEqual([pending, pending]);
   });
 
   it('claims only live environments bound to the same study workspace and owner', async () => {

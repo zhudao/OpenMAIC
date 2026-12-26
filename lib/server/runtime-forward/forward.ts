@@ -94,25 +94,23 @@ export function callerHeaders(headers: Headers): Headers {
   return without(headers, NOT_FROM_THE_CALLER);
 }
 
-const NOT_FROM_THE_RUNTIME = new Set([
-  ...CONNECTION_HEADERS,
-  // `fetch` has decoded the body.
-  'content-encoding',
-  'content-length',
-  'date',
-]);
+const NOT_FROM_THE_RUNTIME = new Set([...CONNECTION_HEADERS, 'content-encoding', 'date']);
 
-/** The commands `authorizeSessionTurn` is asked about. It is not given the cookies. */
-const SESSION_TURNS: ReadonlySet<OperationId> = new Set<OperationId>([
+/**
+ * The commands `authorizeSessionTurn` and `authorizeUpload` are asked about.
+ * They are not given the cookies.
+ */
+const ADMITTED_BY_THE_HOST: ReadonlySet<OperationId> = new Set<OperationId>([
   'createSession',
   'sendSessionMessage',
   'answerSessionQuestion',
+  'registerMaterial',
 ]);
 
 function hookHeaders({ operationId, caller }: RuntimeCall): Headers {
   if (!caller) return new Headers();
   if (operationId === 'startGeneration') return callerHeaders(caller);
-  if (!SESSION_TURNS.has(operationId)) return new Headers();
+  if (!ADMITTED_BY_THE_HOST.has(operationId)) return new Headers();
   const headers = callerHeaders(caller);
   headers.delete('cookie');
   return headers;
@@ -120,7 +118,10 @@ function hookHeaders({ operationId, caller }: RuntimeCall): Headers {
 
 /** The Runtime's response headers to pass on. */
 export function answerHeaders(response: Response): Headers {
-  return without(response.headers, NOT_FROM_THE_RUNTIME);
+  const headers = without(response.headers, NOT_FROM_THE_RUNTIME);
+  // `fetch` has decoded an encoded body: its length is another one.
+  if (response.headers.has('content-encoding')) headers.delete('content-length');
+  return headers;
 }
 
 /**
@@ -129,7 +130,6 @@ export function answerHeaders(response: Response): Headers {
  */
 export async function callRuntime(call: RuntimeCall): Promise<Response> {
   const endpoint = runtimeEndpoint();
-  if (!endpoint) throw new RuntimeUnavailableError();
   const { method } = OPERATIONS[call.operationId];
   const headers = hookHeaders(call);
   for (const [name, value] of Object.entries(call.headers ?? {})) {

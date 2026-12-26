@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
 import { PGlite } from '@electric-sql/pglite';
-import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CourseHooks } from '@/lib/server/persistence-hooks/types';
 
 /**
  * `courses.authorizeCreate` and `courses.onCreated`, end to end: the real
- * routes and owner-bound store on an in-memory PostgreSQL. The deprecated
- * hooks have their own suite (`host-create-hooks.test.ts`).
+ * routes, Runtime and owner-bound store on an in-memory PostgreSQL. When they are
+ * asked and about whom has its own suite (`host-create-hooks.test.ts`).
  */
 
 class PGlitePool {
@@ -22,6 +21,8 @@ class PGlitePool {
   async connect() {
     return { query: (text: string, params?: unknown[]) => this.query(text, params), release() {} };
   }
+
+  on() {}
 
   async end() {
     await this.db.close();
@@ -39,6 +40,7 @@ const courseDocument = (id: string) => ({
 
 describe('course hooks', () => {
   let pool: PGlitePool;
+  let runtime: { close(): Promise<void> } | undefined;
 
   const resetHooks = async () =>
     (await import('@/lib/server/persistence-hooks/registry')).resetPersistenceHooksForTests();
@@ -58,6 +60,8 @@ describe('course hooks', () => {
 
   afterEach(async () => {
     vi.useRealTimers();
+    await runtime?.close();
+    runtime = undefined;
     await resetHooks();
     await pool.end();
     vi.unstubAllEnvs();
@@ -80,15 +84,11 @@ describe('course hooks', () => {
     );
   }
 
-  async function postStage(): Promise<Response> {
-    const { POST } = await import('@/app/api/stages/route');
-    return POST(
-      new NextRequest('http://localhost/api/stages', {
-        method: 'POST',
-        headers: { cookie: `anonymous_id=${COOKIE}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ name: 'New course' }),
-      }),
-    );
+  async function createCourse(): Promise<Response> {
+    const { startTestRuntime, v1 } = await import('../helpers/web-runtime');
+    // Started on first use, after the hooks are configured.
+    runtime ??= await startTestRuntime();
+    return v1('POST', '/courses', { cookie: `anonymous_id=${COOKIE}` }, { name: 'New course' });
   }
 
   async function backgroundStore() {
@@ -150,11 +150,11 @@ describe('course hooks', () => {
   it('keeps no attributes row when the host attached none', async () => {
     const onCreated = vi.fn();
     await configure({ onCreated });
-    expect((await postStage()).status).toBe(201);
+    expect((await createCourse()).status).toBe(202);
     await vi.waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
     expect(onCreated.mock.calls[0]![0]).toMatchObject({ attributes: {} });
     await expect(courses()).resolves.toEqual([{ id: expect.any(String), attributes: null }]);
-  });
+  }, 30_000);
 
   it('refuses with the host’s message on a request and a fixed one in the background', async () => {
     const onCreated = vi.fn();
@@ -167,9 +167,9 @@ describe('course hooks', () => {
     await expect(put.json()).resolves.toMatchObject({
       error: { code: 'CREATE_REFUSED', message: 'plan limit reached' },
     });
-    const post = await postStage();
+    const post = await createCourse();
     expect(post.status).toBe(403);
-    await expect(post.json()).resolves.toMatchObject({ errorCode: 'CREATE_REFUSED' });
+    await expect(post.json()).resolves.toMatchObject({ error: { code: 'CREATE_REFUSED' } });
     await expect(
       (await backgroundStore()).saveDocument(courseDocument('course-2') as never),
     ).rejects.toMatchObject({
@@ -178,7 +178,7 @@ describe('course hooks', () => {
     });
     await expect(strayRows()).resolves.toEqual({ n: 0 });
     expect(onCreated).not.toHaveBeenCalled();
-  });
+  }, 30_000);
 
   it('creates nothing when the admission fails or answers something malformed', async () => {
     const answers: (() => unknown)[] = [

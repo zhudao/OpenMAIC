@@ -67,13 +67,14 @@ import type {
 import type { SceneContentResult } from '@/lib/server/generation/steps/scene-content';
 import type { SpeechAction } from '@/lib/types/action';
 import type { ImageMapping, PdfImage, UserRequirements } from '@/lib/types/generation';
-import { storeGeneratedAsset } from '@/lib/server/store-generated-asset';
-import { getGenerationRunHooks } from '@/lib/server/generation-run-hooks/registry';
+import { AssetStorageFullError, storeGeneratedAsset } from '@/lib/server/store-generated-asset';
 import {
   classifyHostFailure,
   isNonRetryableHostFailure,
+  hostNeedsCurrentOwner,
   runGenerationExecution,
 } from '@/lib/server/generation-run-hooks/runtime';
+import { updateServiceCaller } from '@/lib/server/service-calls/scope';
 import type { GeneratedAgentConfig, Scene, Stage } from '@/lib/types/stage';
 import { lazyBoundedMap } from '@/lib/utils/concurrency';
 import { hostErrorCode } from '@/runtime/contract/schema/error-codes';
@@ -372,10 +373,8 @@ export async function executeGenerationRun(
   options: ExecuteRunOptions,
 ): Promise<RunExecutionOutcome> {
   const { run, lease, takeover } = claim;
-  // Resolved only for a wrapper: the execution resolves it again itself.
-  const currentOwnerId = getGenerationRunHooks().wrapExecution
-    ? await currentOwnerOf(run.ownerId)
-    : run.ownerId;
+  // Resolved only for a hook: the execution resolves it again itself.
+  const currentOwnerId = hostNeedsCurrentOwner() ? await currentOwnerOf(run.ownerId) : run.ownerId;
   const result = await runGenerationExecution(
     {
       kind: 'generation-run',
@@ -409,7 +408,12 @@ async function executeClaimedRun(
   const input = run.input;
   // The owner the run works for now, refreshed at every step boundary: a
   // claim may move the run's owner into an account while it generates.
-  let owner = await currentOwnerOf(run.ownerId);
+  const refreshedOwner = async () => {
+    const ownerId = await currentOwnerOf(run.ownerId);
+    updateServiceCaller({ ownerId });
+    return ownerId;
+  };
+  let owner = await refreshedOwner();
   const steps = await readGenerationRunSteps(run.id);
   const output = <T>(stepId: string) => steps.get(stepId) as T | undefined;
   const commit = async (change: StepCommit) => {
@@ -489,7 +493,11 @@ async function executeClaimedRun(
           fence: (tx) => fenceGenerationRunWriteIn(tx, lease),
         });
         if (stored.status === 'refused') {
-          throw new Error('Asset storage is full; the material images could not be stored');
+          // Its own class, so the run fails as "storage is full" and not as a
+          // material that could not be parsed.
+          throw new AssetStorageFullError(
+            'Asset storage is full; the material images could not be stored',
+          );
         }
         allocated.push(stored.assetId);
         pdfImages.push({ ...image, src: '', assetId: stored.assetId });
@@ -940,7 +948,7 @@ async function executeClaimedRun(
           generatedAgentConfigs: profiles,
         };
       } catch (error) {
-        if (isAbortError(error)) throw error;
+        if (isAbortError(error) || isGenerationRunLeaseLostError(error)) throw error;
         // A host failure no retry helps pauses the run here instead.
         if (isNonRetryableHostFailure(error)) throw error;
         // As the browser does: the learner's selected preset agents teach.
@@ -1142,7 +1150,7 @@ async function executeClaimedRun(
   const placeHeldMedia = async (scene: Scene): Promise<StepCommit> => {
     const placed: NonNullable<StepCommit['steps']> = [];
     const events: NewGenerationRunEvent[] = [];
-    owner = await currentOwnerOf(run.ownerId);
+    owner = await refreshedOwner();
     for (const { request } of mediaItems()) {
       const checkpoint = mediaCheckpoint(request.elementId);
       if (checkpoint?.status !== 'stored' && checkpoint?.status !== 'done') continue;
@@ -1220,6 +1228,7 @@ async function executeClaimedRun(
       });
     }
     run = committed!;
+    updateServiceCaller({ courseId: stage.id });
     steps.set(stepId, change.step!.output);
     for (const checkpoint of change.steps ?? []) steps.set(checkpoint.id, checkpoint.output);
     reportCommittedRunEvents(run, change.events ?? [], currentOwnerOf);
@@ -1306,7 +1315,7 @@ async function executeClaimedRun(
     events: NewGenerationRunEvent[],
   ): Promise<boolean> =>
     exclusive(async () => {
-      owner = await currentOwnerOf(run.ownerId);
+      owner = await refreshedOwner();
       const stageId = agents().stage.id;
       const course = await loadRunCourse({ ownerId: owner, lease, stageId });
       const candidates = course.scenes.filter((scene) =>
@@ -1479,7 +1488,7 @@ async function executeClaimedRun(
    * costs the poster.
    */
   const placeStoredMedia = async () => {
-    owner = await currentOwnerOf(run.ownerId);
+    owner = await refreshedOwner();
     for (const { request } of mediaItems()) {
       const checkpoint = mediaCheckpoint(request.elementId);
       if (checkpoint?.status !== 'stored') continue;
@@ -1518,7 +1527,7 @@ async function executeClaimedRun(
           services,
           owner: () => owner,
           refreshOwner: async () => {
-            owner = await currentOwnerOf(run.ownerId);
+            owner = await refreshedOwner();
           },
           stageId: agents().stage.id,
           outline: outline(),
@@ -1778,7 +1787,7 @@ async function executeClaimedRun(
   try {
     for (;;) {
       if (signal.aborted) return 'interrupted';
-      owner = await currentOwnerOf(run.ownerId);
+      owner = await refreshedOwner();
       const advance = advanceRun({
         state: run.state,
         runInput: input,

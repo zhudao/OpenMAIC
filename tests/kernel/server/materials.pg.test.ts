@@ -35,6 +35,8 @@ import {
   AGENT_EVENT_NOTIFY_CHANNEL,
   hasAgentEventWakeupSubscriber,
 } from '@/lib/server/agent-runtime/event-notify-bus';
+import { configureGenerationRunHooks } from '@/lib/server/generation-run-hooks';
+import { resetGenerationRunHooksForTests } from '@/lib/server/generation-run-hooks/registry';
 import { runNextOwnerExtraction } from '@/lib/server/material-extraction/owner-extraction';
 
 import { bootKernel, SERVICE_KEY, servicePrincipal, type Kernel } from './_kernel';
@@ -262,6 +264,31 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('materials over the Runtime entry'
       failure: { message: expect.any(String) },
     });
     expect(JSON.stringify(failed)).not.toContain('private detail');
+    // Its code is for a refusal of the host only.
+    expect(failed.failure).not.toHaveProperty('errorCode');
+  });
+
+  it('gives the code and the message of a host that refuses to have a file read', async () => {
+    const client = kernel.as(owner());
+    const id = await upload(client);
+    resetGenerationRunHooksForTests();
+    configureGenerationRunHooks({
+      name: 'host',
+      wrapExecution: () => Promise.reject(new Error('Balance too low')),
+      classifyFailure: (error) =>
+        error instanceof Error && error.message === 'Balance too low'
+          ? { errorCode: 'NO_BALANCE', retryable: false }
+          : undefined,
+    });
+    try {
+      await processNext(lesson);
+    } finally {
+      resetGenerationRunHooksForTests();
+    }
+    expect((await client.getMaterialSnapshot({ id })).failure).toEqual({
+      errorCode: 'NO_BALANCE',
+      message: 'Balance too low',
+    });
   });
 
   it('says how much was read, and that the built-in parser stood in for the service', async () => {
@@ -356,6 +383,28 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('materials over the Runtime entry'
     const id = await register(client, pdf(64));
     const full = vi.spyOn(PgAssetStore.prototype, 'put');
     full.mockRejectedValue(new AssetQuotaExceededError());
+    try {
+      expect(await refusal(client.putMaterialPart({ id, number: '1', body: pdf(64) }))).toEqual({
+        status: 507,
+        code: 'ASSET_QUOTA_EXCEEDED',
+      });
+    } finally {
+      full.mockRestore();
+    }
+  });
+
+  it('answers 507 too when the refusal comes from another copy of the storage package', async () => {
+    // Under the web server the asset store can come from a second copy of
+    // `@openmaic/storage`, and an error of that copy's class fails
+    // `instanceof` here. Its code still names it (#2634).
+    const client = kernel.as(owner());
+    const id = await register(client, pdf(64));
+    const full = vi.spyOn(PgAssetStore.prototype, 'put');
+    full.mockRejectedValue(
+      Object.assign(new Error('@openmaic/storage: asset quota exceeded for this principal'), {
+        code: 'ASSET_QUOTA_EXCEEDED',
+      }),
+    );
     try {
       expect(await refusal(client.putMaterialPart({ id, number: '1', body: pdf(64) }))).toEqual({
         status: 507,

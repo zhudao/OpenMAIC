@@ -162,6 +162,8 @@ interface PlaybackChromeRootProps {
   readonly onOpenInWorkspace?: () => void;
   /** A visitor's way into their own workbench (see `HeaderControls`). */
   readonly makeOwnCourseHref?: string;
+  /** Whether the viewer can duplicate this course into their own server library. */
+  readonly canCopyCourse?: boolean;
   /** The workspace pane draws its own header around a hosted classroom. */
   readonly hideHeader?: boolean;
   readonly onInteractivePickerChange?: (state: PlaybackInteractivePickerState | null) => void;
@@ -185,6 +187,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
       workbenchControls,
       onOpenInWorkspace,
       makeOwnCourseHref,
+      canCopyCourse,
       hideHeader,
       onInteractivePickerChange,
     },
@@ -374,8 +377,8 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
     const pendingCursorRef = useRef<{ stageId: string; cursor: PlaybackCursor } | null>(null);
     const stageRef = useRef<HTMLDivElement>(null);
     const pauseEmbeddedMedia = useCallback(() => {
-      stageRef.current?.querySelectorAll('video').forEach((video) => {
-        if (!video.paused) video.pause();
+      stageRef.current?.querySelectorAll<HTMLMediaElement>('audio, video').forEach((media) => {
+        if (!media.paused) media.pause();
       });
       pauseInteractiveMedia();
     }, [pauseInteractiveMedia]);
@@ -2061,6 +2064,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
               workbenchControls={workbenchControls}
               onOpenInWorkspace={onOpenInWorkspace}
               makeOwnCourseHref={makeOwnCourseHref}
+              canCopyCourse={canCopyCourse}
             />
           )}
 

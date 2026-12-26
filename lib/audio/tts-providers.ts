@@ -14,6 +14,7 @@
  * - ElevenLabs TTS: https://elevenlabs.io/docs/api-reference/text-to-speech/convert
  * - Google Gemini TTS: https://ai.google.dev/gemini-api/docs/speech-generation
  * - DeepSeek TTS: https://api-docs.deepseek.com/guides/tts
+ * - Olive: a token plan connected by signing in
  * - Browser Native: Web Speech API (client-side only)
  *
  * HOW TO ADD A NEW PROVIDER:
@@ -130,6 +131,7 @@ import {
   DEEPSEEK_TOOLS_DEFAULT_BASE_URL,
   deepseekToolsEndpoint,
 } from '@/lib/web-search/deepseek-endpoint';
+import { runServiceCall } from '@/lib/server/service-calls/scope';
 
 const log = createLogger('TTSProviders');
 
@@ -313,10 +315,11 @@ export function throwIfTtsRateLimited(
  * cancel aborts the in-flight fetch within seconds and a hung provider fails
  * with {@link TTSRequestTimeoutError} instead of hanging forever.
  */
-export async function generateTTS(
-  config: TTSModelConfig,
-  text: string,
-): Promise<TTSGenerationResult> {
+export function generateTTS(config: TTSModelConfig, text: string): Promise<TTSGenerationResult> {
+  return runServiceCall({ kind: 'tts', purpose: 'speech' }, () => synthesize(config, text));
+}
+
+async function synthesize(config: TTSModelConfig, text: string): Promise<TTSGenerationResult> {
   const provider = TTS_PROVIDERS[config.providerId as keyof typeof TTS_PROVIDERS];
 
   // Validate API key if required (only for built-in providers with known config)
@@ -348,6 +351,8 @@ export async function generateTTS(
         return await generateXiaomiTTS(config, text, signal);
       case 'deepseek-tts':
         return await generateDeepSeekTTS(config, text, signal);
+      case 'olive-tts':
+        return await generateOliveTTS(config, text, signal);
       case 'doubao-tts':
         return await generateDoubaoTTS(config, text, signal);
       case 'elevenlabs-tts':
@@ -1785,4 +1790,65 @@ async function generateDeepSeekTTS(
   }
   const audio = finalizeDeepSeekWav(bytes);
   return { audio, format: 'wav' };
+}
+
+/**
+ * Olive: an OpenAI-shaped speech request, without a format to ask for. The
+ * answer is either the audio itself or `{ audioUrl, format }`, a short-lived
+ * link to it.
+ */
+async function generateOliveTTS(
+  config: TTSModelConfig,
+  text: string,
+  signal: AbortSignal,
+): Promise<TTSGenerationResult> {
+  const provider = TTS_PROVIDERS['olive-tts'];
+  const response = await ttsFetch(
+    config,
+    `${config.baseUrl || provider.defaultBaseUrl}/audio/speech`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify({
+        model: config.modelId || provider.defaultModelId,
+        input: text,
+        voice: config.voice || DEFAULT_TTS_VOICES['olive-tts'],
+      }),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({ error: response.statusText }));
+    const options = { cause: { data: error } };
+    throwIfTtsRateLimited('Olive', response.status, response.headers?.get('retry-after'), options);
+    throw new Error(
+      `Olive TTS API error (${response.status}): ${error.error?.message || response.statusText}`,
+      options,
+    );
+  }
+  if (!response.headers.get('content-type')?.includes('application/json')) {
+    return await validateTTSAudioResponse(response, 'Olive');
+  }
+  const { audioUrl, format } = (await response.json()) as { audioUrl?: unknown; format?: unknown };
+  if (typeof audioUrl !== 'string' || !URL.canParse(audioUrl)) {
+    throw new TTSInvalidResponseError(
+      'Olive',
+      'Olive TTS returned neither audio nor a link to it.',
+    );
+  }
+  // The link is on another host: it gets no key, and the operator's address
+  // policy rather than the one of a configured endpoint.
+  const download = await ttsFetch(undefined, audioUrl, { signal });
+  if (!download.ok) {
+    await download.body?.cancel().catch(() => undefined);
+    throw new Error(`Olive TTS audio download failed (${download.status})`);
+  }
+  return await validateTTSAudioResponse(
+    download,
+    'Olive',
+    typeof format === 'string' ? format : undefined,
+  );
 }

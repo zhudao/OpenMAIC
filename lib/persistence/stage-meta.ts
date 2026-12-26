@@ -114,9 +114,9 @@ export async function adoptLegacyDocumentOwners(
  * written before `stage_meta` existed, and must run before anything serves a
  * course: nothing else reads the owner recorded on a document row. It runs
  * once per database, at provider startup and outside any request, so it
- * records ownership **without** the host create hooks (`authorizeCreate` /
- * `onCreate`): there is no request, principal, or create transaction to run
- * them in. Releases from 1.1.x on record every course they create in
+ * records ownership **without** the host create hooks (`courses.authorizeCreate`
+ * / `courses.onCreated`): there is no request, principal, or create transaction
+ * to run them in. Releases from 1.1.x on record every course they create in
  * `stage_meta` as well, and adopt column-only owners on their own starts, so
  * nothing written after this ran needs it again. When it does adopt, it says
  * how many so an operator can reconcile any host rows those courses lack.
@@ -137,11 +137,31 @@ async function adoptLegacyDocumentOwnersOnce(queryable: Queryable): Promise<void
   }
 }
 
+/**
+ * Version 3: backfill legacy courses adopted at boot whose document outline
+ * already records completion. `adoptLegacyDocumentOwners` records ownership
+ * without the host write fence, so it could not set this mirror; set it here
+ * for every course whose outline says generation finished.
+ */
+const BACKFILL_GENERATION_COMPLETE_FROM_OUTLINE = `
+UPDATE stage_meta AS meta
+   SET generation_complete = true
+  FROM document_outlines AS outline
+ WHERE outline.stage_id = meta.stage_id
+   AND meta.generation_complete = false
+   AND outline.data->>'generationComplete' = 'true';
+`;
+
 export const STAGE_META_MIGRATIONS: SchemaMigrationSet = {
   store: 'stage-meta',
   migrations: [
     { version: 1, name: 'baseline', up: STAGE_META_SCHEMA, transaction: false },
     { version: 2, name: 'adopt_legacy_document_owners', up: adoptLegacyDocumentOwnersOnce },
+    {
+      version: 3,
+      name: 'backfill_generation_complete_from_outline',
+      up: BACKFILL_GENERATION_COMPLETE_FROM_OUTLINE,
+    },
   ],
 };
 

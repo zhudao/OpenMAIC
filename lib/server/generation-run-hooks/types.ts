@@ -3,7 +3,7 @@
  * background extraction of uploaded materials, and the messages that put the
  * agent of the workbench to work.
  *
- * Five points where a host adds behavior around generation without forking
+ * Seven points where a host adds behavior around generation without forking
  * the run engine, for example to meter usage, enforce a quota or keep an
  * audit trail:
  *
@@ -11,6 +11,10 @@
  *   exists, and attach attributes to it.
  * - {@link GenerationRunHooks.authorizeSessionTurn}: admit or refuse a message
  *   to the agent before it is posted, and attach attributes to it.
+ * - {@link GenerationRunHooks.authorizeUpload}: admit or refuse a file before
+ *   it is uploaded, and attach attributes to it.
+ * - {@link GenerationRunHooks.authorizeMaterial}: admit or refuse an uploaded
+ *   file, and then the text found in it, before anything uses them.
  * - {@link GenerationRunHooks.wrapExecution}: run every claimed execution inside
  *   the host's own context (an `AsyncLocalStorage` scope, a tracing span).
  * - {@link GenerationRunHooks.classifyFailure}: say what a host error thrown
@@ -22,8 +26,6 @@
  * `register()` (see `./registry.ts`). With nothing registered, generation
  * behaves exactly as it did before the hooks existed.
  */
-import type { Queryable } from '@openmaic/storage/document/pg';
-
 import type { GenerationRunInput } from '@/lib/server/generation/run/types';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 
@@ -42,7 +44,7 @@ export type GenerationStartOrigin = 'generation-runs' | 'generate-classroom';
 
 /** What {@link GenerationRunHooks.authorizeStart} is given. */
 export interface GenerationStartContext {
-  /** The id the run will have if the start is admitted. */
+  /** The id the run will have if it is created. */
   readonly runId: string;
   /** The principal the request resolved to. */
   readonly principal: OwnerPrincipal;
@@ -57,11 +59,6 @@ export interface GenerationStartContext {
    */
   readonly request: Request;
   readonly origin: GenerationStartOrigin;
-  /**
-   * The transaction that creates the run. Statements on it commit or roll
-   * back with the run; the owner's starts are serialized on it.
-   */
-  readonly tx: Queryable;
 }
 
 /** The answer of {@link GenerationRunHooks.authorizeStart}. */
@@ -108,11 +105,61 @@ export interface SessionTurnContext {
   readonly headers: Headers;
 }
 
-/** The answer of {@link GenerationRunHooks.authorizeSessionTurn}. */
+/** What {@link GenerationRunHooks.authorizeUpload} is given. */
+export interface UploadContext {
+  /** The principal the request resolved to. */
+  readonly principal: OwnerPrincipal;
+  /** The owner of the material (`principal.ownerId`). */
+  readonly ownerId: string;
+  /** The file's name, as the owner chose it. */
+  readonly name: string;
+  readonly mimeType: string;
+  /** The size of the whole file; an upload of any other size is not accepted. */
+  readonly bytes: number;
+  /** The request's headers, without `authorization`, `cookie` and the Runtime's credentials. */
+  readonly headers: Headers;
+}
+
+/** What {@link GenerationRunHooks.authorizeMaterial} is given. */
+export type MaterialContext = {
+  readonly materialId: string;
+  /** The owner of the material (a claim moves materials with it). */
+  readonly ownerId: string;
+  readonly currentOwnerId: string;
+  /** What `authorizeUpload` attached to the material; empty when nothing was. */
+  readonly attributes: GenerationRunAttributes;
+  readonly mimeType: string;
+  /** The size of the file. */
+  readonly bytes: number;
+} & (
+  | {
+      /** The file itself, before anything reads it. */
+      readonly stage: 'original';
+      readonly read: () => Promise<Uint8Array>;
+    }
+  | {
+      /** The text found in it, before it is kept. */
+      readonly stage: 'text';
+      readonly text: string;
+    }
+);
+
+/** The answer of {@link GenerationRunHooks.authorizeMaterial}. */
+export type MaterialDecision =
+  | { readonly allow: true }
+  | {
+      readonly allow: false;
+      /** One of the host's own: upper-case letters, digits and `_`. */
+      readonly code: string;
+      /** For a person, on one line; more than 300 characters are cut. The web app logs it only. */
+      readonly message: string;
+    };
+
+/** The answer of {@link GenerationRunHooks.authorizeSessionTurn} and of `authorizeUpload`. */
 export type SessionTurnDecision =
   | {
       readonly allow: true;
-      /** Kept with the message (at most 8 KiB as JSON), and never sent to a client. */
+      /** Kept with the message or the material (at most 8 KiB as JSON), and never sent to a client. */
       readonly attributes?: GenerationRunAttributes;
     }
   | {
@@ -165,6 +212,10 @@ export type GenerationExecutionContext =
       /** The owner of the material (a claim moves materials with it). */
       readonly ownerId: string;
       readonly currentOwnerId: string;
+      /** What `authorizeUpload` attached to the material; empty when nothing was. */
+      readonly attributes: GenerationRunAttributes;
+      /** 1 for the first extraction after an upload or a Retry; more when it is tried again. */
+      readonly attempt: number;
     }
   | {
       /**
@@ -255,14 +306,21 @@ export interface GenerationRunHooks {
   /** Short label for logs and boot errors. */
   readonly name: string;
   /**
-   * May this start create a run? It runs while the owner's starts are
-   * serialized on `tx`: keep it fast, and do no network I/O in it. Called once per start on
+   * May this start create a run? Called for a start on
    * `POST /api/generation-runs` and `POST /api/generate-classroom`, after
    * every built-in check (the body, the required models, the materials and
-   * agents, the owner's run limits), inside the transaction that creates the
-   * run, before its row is written. A refusal answers the request with the
-   * refusal's status, code and message, and no run is created; a throw is a
-   * `500`.
+   * agents, the owner's run limits).
+   *
+   * It is asked before the transaction that creates the run, so it may use the
+   * network or the host's own database, and the start can still be refused
+   * after an `allow`: the owner's limits are decided in that transaction. Do
+   * not charge here. Two requests at once with one `Idempotency-Key` both ask,
+   * each with a `runId` of its own, and create one run. One repeated after it
+   * was accepted does not ask.
+   *
+   * A refusal answers the request with the refusal's status, code and message.
+   * A throw, a malformed answer or none within 5 seconds is a `500`. In either
+   * case no run is created.
    */
   readonly authorizeStart?: (context: GenerationStartContext) => Promise<GenerationStartDecision>;
   /**
@@ -281,6 +339,36 @@ export interface GenerationRunHooks {
    * seconds is a `500` with the same effect.
    */
   readonly authorizeSessionTurn?: (context: SessionTurnContext) => Promise<SessionTurnDecision>;
+  /**
+   * May the owner upload this file? Called when an upload is registered, after
+   * the checks of its type and size and before anything is sent.
+   *
+   * As for {@link authorizeSessionTurn}: it is asked outside any transaction,
+   * the upload can still be refused after an `allow`, two requests at once with
+   * one `Idempotency-Key` both ask, and one repeated after it was accepted does
+   * not. So do not charge here. After a refusal, a throw, a malformed answer or
+   * none within 5 seconds (a `500`) there is no material.
+   */
+  readonly authorizeUpload?: (context: UploadContext) => Promise<SessionTurnDecision>;
+  /**
+   * May this file be used? Asked in the background about every upload: first
+   * about the file (`original`), then about the text read from it (`text`),
+   * also when that text is one an earlier upload of the same file already has.
+   *
+   * Until both were allowed, the owner can attach the material, but the agent
+   * gets neither the file nor anything found in it, and a course that uses it
+   * waits. After a refusal its processing has failed with the reason `refused`
+   * and the host's code and message: nothing found in it is kept, it cannot be
+   * attached or used for a course, and it is not tried again by itself. The
+   * owner can still open their own file, delete it, or have it processed, and
+   * so asked about, again.
+   *
+   * A throw, a malformed answer or none within 30 minutes is no `allow`: the
+   * extraction is tried again, at most three times in all, and then fails.
+   * Every try asks from the start, so answer the same for the same material.
+   * Materials processed before the hook was registered are not asked about.
+   */
+  readonly authorizeMaterial?: (context: MaterialContext) => Promise<MaterialDecision>;
   /**
    * Runs one claimed execution: of a run (every claim: the first, a
    * takeover after a lease went stale, the claim after a Retry or an outline

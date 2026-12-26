@@ -50,8 +50,10 @@ export function extractionLabelKey(
   status: MaterialExtractionStatus,
   reasonCode?: MaterialExtractionReasonCode,
   textless = false,
+  /** The host's own sentence is shown for the failure: only a refusal keeps its label beside it. */
+  hostSentence = false,
 ): string {
-  if (status === 'failed' && reasonCode)
+  if (status === 'failed' && reasonCode && (!hostSentence || reasonCode === 'refused'))
     return `workspace.knowledgeBase.failure.${reasonCode}.label`;
   switch (status) {
     case 'pending':
@@ -82,6 +84,7 @@ export interface LibraryMaterial {
     readonly status: MaterialExtractionStatus;
     readonly reasonCode?: MaterialExtractionReasonCode;
     readonly reasonValues?: MaterialExtractionReasonValues;
+    readonly errorCode?: string;
     /** Read by the server's own parser because the configured service failed. */
     readonly parsedLocally?: true;
     /** An image no text was read from: there is nothing in it to search for. */
@@ -160,15 +163,30 @@ export interface MaterialExtractionState {
   readonly status: MaterialExtractionStatus;
   readonly reasonCode?: MaterialExtractionReasonCode;
   readonly reasonValues?: MaterialExtractionReasonValues;
+  /** The code a host gave its own failure. */
+  readonly errorCode?: string;
 }
 
-export function extractionOf({ processing, failure }: MaterialListItem): MaterialExtractionState {
+/** The messages of a host already in the console: a material is read again and again. */
+const logged = new Set<string>();
+
+export function extractionOf({
+  id,
+  processing,
+  failure,
+}: MaterialListItem): MaterialExtractionState {
+  if (failure?.errorCode) {
+    const line = `[materials] ${id} failed: ${failure.errorCode}: ${failure.message}`;
+    if (!logged.has(line)) console.warn(line);
+    logged.add(line);
+  }
   const reasonCode = extractionReasonCodeOf(failure?.reasonCode);
   const reasonValues = extractionReasonValuesOf(reasonCode, failure?.reasonValues);
   return {
     status: processing,
     ...(reasonCode ? { reasonCode } : {}),
     ...(reasonValues ? { reasonValues } : {}),
+    ...(failure?.errorCode ? { errorCode: failure.errorCode } : {}),
   };
 }
 

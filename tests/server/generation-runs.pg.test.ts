@@ -53,6 +53,7 @@ import {
   confirmDueGenerationRunOutlines,
   confirmGenerationRunOutline,
   createGenerationRun,
+  generateRunId,
   discardGenerationRun,
   GenerationRunLeaseLostError,
   holdGenerationRunOutline,
@@ -84,7 +85,7 @@ import { runNextOwnerExtraction } from '@/lib/server/material-extraction/owner-e
 import type { SceneOutline } from '@/lib/types/generation';
 import type { Scene } from '@/lib/types/stage';
 
-import { startTestEmbeddedRuntime } from '../helpers/embedded-runtime';
+import { startTestRuntime } from '../helpers/web-runtime';
 import { finalizeOwnerMaterial, registerOwnerMaterial } from '../persistence/_owner-materials';
 
 const contractUrl = process.env.PG_CONTRACT_URL;
@@ -329,7 +330,7 @@ function cookie(value: string) {
 describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
   let admin: Pool;
   let pool: Pool;
-  let runtime: Awaited<ReturnType<typeof startTestEmbeddedRuntime>>;
+  let runtime: Awaited<ReturnType<typeof startTestRuntime>>;
   const previousEnv = {
     DATABASE_URL: process.env.DATABASE_URL,
     ASSET_S3_BUCKET: process.env.ASSET_S3_BUCKET,
@@ -346,7 +347,7 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
     process.env.ASSET_S3_BUCKET = '';
     resetGenerationRunSchemaForTests();
     await getServerPersistenceProvider(databaseUrl, () => pool);
-    runtime = await startTestEmbeddedRuntime();
+    runtime = await startTestRuntime();
   });
 
   beforeEach(() => {
@@ -378,6 +379,7 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
 
   async function start(input = runInput(), ownerId = OWNER) {
     return createGenerationRun(ownerId, input, {
+      id: generateRunId(),
       maxActiveRunsPerOwner: 50,
       maxWaitingRunsPerOwner: 50,
     });
@@ -1457,17 +1459,20 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
     const owner = 'anon:6f5e4d3c-2b1a-4f9e-8d7c-6b5a4f3e2d1c';
     const { services } = fakeServices({ research: async () => null });
     const waiting = await createGenerationRun(owner, runInput(), {
+      id: generateRunId(),
       maxActiveRunsPerOwner: 1,
       maxWaitingRunsPerOwner: 50,
     });
     await expect(
       createGenerationRun(owner, runInput(), {
+        id: generateRunId(),
         maxActiveRunsPerOwner: 1,
         maxWaitingRunsPerOwner: 50,
       }),
     ).rejects.toThrow(/do not count/);
     expect(await drive(waiting.id, services)).toBe('waiting');
     const next = await createGenerationRun(owner, runInput(), {
+      id: generateRunId(),
       maxActiveRunsPerOwner: 1,
       maxWaitingRunsPerOwner: 50,
     });
@@ -1803,10 +1808,13 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
     const ownerCookie = owner.slice('anon:'.length);
     const { services } = fakeServices({ research: async () => null });
     const limits = { maxActiveRunsPerOwner: 1, maxWaitingRunsPerOwner: 50 };
-    const waiting = await createGenerationRun(owner, runInput(), limits);
+    const waiting = await createGenerationRun(owner, runInput(), {
+      id: generateRunId(),
+      ...limits,
+    });
     expect(await drive(waiting.id, services)).toBe('waiting');
     // The waiting run does not count, so another one may start...
-    const busy = await createGenerationRun(owner, runInput(), limits);
+    const busy = await createGenerationRun(owner, runInput(), { id: generateRunId(), ...limits });
     expect(busy.state).toBe('preparing');
     // ...but confirming the first would make two in progress.
     await expect(
@@ -1838,11 +1846,14 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
     const owner = 'anon:4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a';
     const { services } = fakeServices({ research: async () => null });
     const limits = { maxActiveRunsPerOwner: 50, maxWaitingRunsPerOwner: 1 };
-    const waiting = await createGenerationRun(owner, runInput(), limits);
+    const waiting = await createGenerationRun(owner, runInput(), {
+      id: generateRunId(),
+      ...limits,
+    });
     expect(await drive(waiting.id, services)).toBe('waiting');
-    await expect(createGenerationRun(owner, runInput(), limits)).rejects.toThrow(
-      /wait for an outline confirmation/,
-    );
+    await expect(
+      createGenerationRun(owner, runInput(), { id: generateRunId(), ...limits }),
+    ).rejects.toThrow(/wait for an outline confirmation/);
   });
 
   it('a generated outline with model-style nulls and extras confirms unchanged', async () => {
@@ -1962,6 +1973,7 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
       },
     });
     const run = await createGenerationRun(anonymous, runInput({ outlineReview: 'auto' }), {
+      id: generateRunId(),
       maxActiveRunsPerOwner: 50,
       maxWaitingRunsPerOwner: 50,
     });
@@ -2127,7 +2139,7 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
     const run = await createGenerationRun(
       owner,
       runInput({ agents: { mode: 'preset', agentIds: ['custom-teacher'] }, outlineReview: 'auto' }),
-      { maxActiveRunsPerOwner: 50, maxWaitingRunsPerOwner: 50 },
+      { id: generateRunId(), maxActiveRunsPerOwner: 50, maxWaitingRunsPerOwner: 50 },
     );
     expect(await drive(run.id, services)).toBe('completed');
     expect(calls.sceneContent[0]!.agents).toEqual([
@@ -3792,40 +3804,6 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
       });
     });
 
-    it('generation-complete answers 409 while the run produces the course', async () => {
-      const blocked = gate();
-      const reached = gate();
-      const { services } = mediaServices({
-        mediaConnections: async () => ({ image: OFF, video: OFF }),
-        sceneContent: async (owner, input, ctx) => {
-          if (input.outline.id === 'o3') {
-            reached.release();
-            await blocked.promise;
-          }
-          return fakeServices().services.sceneContent(owner, input, ctx);
-        },
-      });
-      const run = await start(runInput({ outlineReview: 'auto' }));
-      const execution = drive(run.id, services);
-      await reached.promise;
-      const stageId = (await readGenerationRun(run.id, OWNER))!.stageId!;
-      const route = await import('@/app/api/stages/[id]/generation-complete/route');
-      const mark = () =>
-        route.POST(
-          new NextRequest(`http://localhost/api/stages/${stageId}/generation-complete`, {
-            method: 'POST',
-            headers: cookie(OWNER_COOKIE),
-          }),
-          { params: Promise.resolve({ id: stageId }) },
-        );
-      const refused = await mark();
-      expect(refused.status).toBe(409);
-      expect(await refused.json()).toMatchObject({ error: { code: 'COURSE_GENERATING' } });
-      blocked.release();
-      expect(await execution).toBe('completed');
-      expect((await mark()).status).toBe(200);
-    });
-
     it('keeps the course read-only to every other writer until its run completes', async () => {
       const blocked = gate();
       const reached = gate();
@@ -3847,18 +3825,20 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
       const document = (await editor.loadDocument(stageId))!;
 
       // The classroom editor's whole-document save, through the route.
-      const stages = await import('@/app/api/stages/[id]/route');
+      // It cannot mark the course's generation complete either.
+      const { handlePersistenceRequest } = await import('@/app/api/persistence/[...path]/route');
+      const outline = { ...document.outline!, generationComplete: true };
       const save = () =>
-        stages.PUT(
-          new NextRequest(`http://localhost/api/stages/${stageId}`, {
+        handlePersistenceRequest(
+          new Request(`http://localhost/api/persistence/documents/${stageId}`, {
             method: 'PUT',
             headers: { ...cookie(OWNER_COOKIE), 'content-type': 'application/json' },
-            body: JSON.stringify(document),
+            body: JSON.stringify({ ...document, outline }),
           }),
-          { params: Promise.resolve({ id: stageId }) },
+          { poolFactory: () => pool },
         );
       const refused = await save();
-      expect(refused.status).toBe(409);
+      expect(refused.status).toBe(403);
       expect(await refused.json()).toMatchObject({ error: { code: 'COURSE_GENERATING' } });
       // Every content write of the store, and the Pro agent's background store.
       await expect(editor.putScene(stageId, document.scenes[0]!)).rejects.toMatchObject({
@@ -3883,7 +3863,7 @@ describe.skipIf(!contractUrl)('generation runs on PostgreSQL', () => {
 
       blocked.release();
       expect(await execution).toBe('completed');
-      expect((await save()).status).toBe(200);
+      expect((await save()).status).toBe(204);
       await agent.putScene(stageId, (await editor.loadDocument(stageId))!.scenes[0]!);
     });
   });

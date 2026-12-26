@@ -3,10 +3,9 @@
  * they are filed in. Another owner's material or folder answers the same 404
  * as an unknown one.
  */
-import { AssetQuotaExceededError } from '@openmaic/storage';
-
-import { DEFAULT_MATERIAL_PAGE } from '@/runtime/contract';
+import { DEFAULT_MATERIAL_PAGE, hostErrorCode } from '@/runtime/contract';
 import { json, refuse, type ErrorResult, type OperationHandler } from '@/runtime/server/handler';
+import { isAssetQuotaExceededError } from '@/lib/persistence/asset-quota';
 import { materialDisplayName } from '@/lib/persistence/material-library';
 import {
   getReadyOwnerMaterials,
@@ -14,6 +13,7 @@ import {
 } from '@/lib/persistence/owner-materials';
 import type { AcceptedCommand } from '@/lib/persistence/runtime-commands';
 import { getServerPersistenceProvider } from '@/lib/persistence/server-provider';
+import { HostRefusedError } from '@/lib/server/generation-run-hooks/admission';
 import { MaterialCommandError, type MaterialRefusal } from '@/lib/server/materials/command-error';
 import {
   completeMaterialUploadOnce,
@@ -43,6 +43,7 @@ import {
 import { receiveMaterialPart } from '@/lib/server/materials/uploads';
 
 import { folderNameRefusal } from './folders';
+import { headersOf, requestHeaders } from './hook-headers';
 import { commonRefusal, notFound, ownerCommand, unstorable } from './owner-command';
 
 const REFUSALS = {
@@ -68,10 +69,15 @@ function materialRefusal(error: unknown): ErrorResult | undefined {
     const limit = details.maxBytes === undefined ? '' : `: at most ${details.maxBytes} bytes`;
     return refuse(status, code, message + limit);
   }
+  if (error instanceof HostRefusedError) {
+    return refuse(error.status, hostErrorCode(error.code), error.message, headersOf(error.headers));
+  }
   if (error instanceof MaterialQuotaExceededError) {
     return refuse(429, 'MATERIAL_QUOTA_EXCEEDED', error.message);
   }
-  if (error instanceof AssetQuotaExceededError) {
+  // By its code too, not only its class: under the web server the store can
+  // come from another copy of `@openmaic/storage` (#2634).
+  if (isAssetQuotaExceededError(error)) {
     return refuse(507, 'ASSET_QUOTA_EXCEEDED', 'The storage quota is used up');
   }
   return undefined;
@@ -110,9 +116,12 @@ export const registerMaterial: OperationHandler<'registerMaterial'> = async ({
   caller,
   idempotencyKey,
   body,
+  headers,
 }) =>
   unstorable(body.name, body.mimeType) ??
-  command(idempotencyKey, () => registerMaterialUploadOnce(caller.principal, idempotencyKey, body));
+  command(idempotencyKey, () =>
+    registerMaterialUploadOnce(caller.principal, idempotencyKey, body, requestHeaders(headers)),
+  );
 
 export const putMaterialPart: OperationHandler<'putMaterialPart'> = async ({
   caller,

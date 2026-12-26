@@ -1,8 +1,9 @@
 /**
- * The error code of a failed step, as the 1.1.x generation routes answered the
- * same failure, so a client shows the same sentence for it as it did when it
- * called those routes itself.
+ * The error code of a failed step of a generation, and of a failed turn of the
+ * agent: what the call behind it answered, by its HTTP status and the type of
+ * the error, never by its text.
  */
+import { isPlanConnectionExpired } from '@/lib/server/connection-text';
 import { ModelAuthorizationError } from '@/lib/server/model-config/model-authorization';
 import { audioFailureKind, AudioProviderError } from '@/lib/audio/provider-error';
 import {
@@ -12,6 +13,8 @@ import {
   upstreamHttpStatus,
 } from '@/lib/server/llm-error-response';
 import { ModelConfigurationError } from '@/lib/server/model-config/llm';
+import { SlotDisabledError, SlotUnassignedError } from '@/lib/server/model-config/runtime';
+import { serviceCallRefusal } from '@/lib/server/service-calls/refusal';
 import { WebSearchConfigError } from '@/lib/server/web-search-config';
 
 import {
@@ -22,6 +25,9 @@ import {
 
 import { StepRefusal } from '../steps/context';
 import { StepTimeoutError } from './deadline';
+
+/** The code `AssetStorageFullError` carries (`@/lib/server/store-generated-asset`). */
+const ASSET_STORAGE_FULL_CODE = 'ASSET_STORAGE_FULL';
 
 /** Public codes include adapter-owned actionable failures; never raw provider bodies. */
 export type RunFailureErrorCode = RunFailureCode['errorCode'];
@@ -50,6 +56,15 @@ const PROVIDER_REFUSALS: Partial<Record<number, ErrorCode>> = {
 };
 
 export function runFailureCode(error: unknown): RunFailureCode {
+  // A service call the host refused: its own code and words.
+  const refusal = serviceCallRefusal(error);
+  if (refusal) {
+    return {
+      errorCode: hostErrorCode(refusal.code),
+      statusCode: refusal.status,
+      message: refusal.message,
+    };
+  }
   if (error instanceof AudioProviderError && error.audioFailureKind === 'voice-incompatible')
     return { errorCode: hostErrorCode(error.code), statusCode: error.httpStatus };
   if (error instanceof ModelAuthorizationError)
@@ -57,9 +72,21 @@ export function runFailureCode(error: unknown): RunFailureCode {
   if (error instanceof ModelConfigurationError || error instanceof WebSearchConfigError) {
     return { errorCode: error.code };
   }
+  if (error instanceof SlotDisabledError) return { errorCode: 'PROVIDER_DISABLED' };
+  if (error instanceof SlotUnassignedError) return { errorCode: 'MODEL_CONFIG_INVALID' };
   // A step that refused its own output (no usable content): the content and
   // actions routes answer it as GENERATION_FAILED.
   if (error instanceof StepRefusal) return { errorCode: 'GENERATION_FAILED' };
+  // The owner's asset pool had no room. Matched on the declared code rather
+  // than the class, like the tools that report it: the code is the part that
+  // survives another module realm. It keeps the code the browser's media
+  // failure table already reads, and 507, the status the upload route answers.
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === ASSET_STORAGE_FULL_CODE
+  )
+    return { errorCode: 'ASSET_QUOTA_EXCEEDED', statusCode: 507 };
   const provider = providerActionRequired(error);
   if (provider)
     return {
@@ -85,6 +112,8 @@ export function runFailureCode(error: unknown): RunFailureCode {
       ...(status !== undefined ? { statusCode: status } : {}),
     };
   }
+  if (isPlanConnectionExpired(error))
+    return { errorCode: 'PLAN_CONNECTION_EXPIRED', statusCode: status };
   if (status !== undefined) {
     return { errorCode: PROVIDER_REFUSALS[status] ?? 'UPSTREAM_ERROR', statusCode: status };
   }
@@ -98,9 +127,11 @@ export function runFailureCode(error: unknown): RunFailureCode {
  *   `voice-incompatible`, e.g. `QWEN_VC_RECLONE_REQUIRED`),
  * - provider plan/balance exhaustion (`PROVIDER_QUOTA_EXHAUSTED`),
  * - adapter-reported account actions (`PROVIDER_ACTION_REQUIRED`),
- * - workspace model authorization refusals (`ModelAuthorizationError`).
+ * - workspace model authorization refusals (`ModelAuthorizationError`),
+ * - a service call the host refused.
  */
 export function isActionableNarrationFailure(error: unknown): boolean {
+  if (serviceCallRefusal(error)) return true;
   if (audioFailureKind(error) === 'voice-incompatible') return true;
   if (error instanceof ModelAuthorizationError) return true;
   const code = runFailureCode(error).errorCode;

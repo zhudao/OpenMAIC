@@ -4,6 +4,8 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 import {
   operations,
@@ -13,6 +15,8 @@ import {
 } from '@/runtime/contract';
 import type { RuntimeCredentials } from '@/runtime/extensions';
 import { createLogger } from '@/lib/logger';
+import { serviceCallRefusal } from '@/lib/server/service-calls/refusal';
+import { withServiceCaller } from '@/lib/server/service-calls/scope';
 
 import { authenticate, type Authenticator } from './auth';
 import { readBearer } from './credentials';
@@ -72,8 +76,8 @@ function sendError(
 }
 
 function sendRefusal(res: ServerResponse, { status, error, headers }: ErrorResult) {
-  const { code, message, reason } = error;
-  send(res, status, { error: { code, message, reason } } satisfies ErrorBody, headers);
+  const { code, message, reason, messageKey } = error;
+  send(res, status, { error: { code, message, reason, messageKey } } satisfies ErrorBody, headers);
 }
 
 export interface RuntimeHttpOptions {
@@ -135,27 +139,39 @@ export function createRuntimeRequestListener(
       if ('refusal' in query) return sendRefusal(res, query.refusal);
       const body = await readBody(req, operation);
       if ('refusal' in body) return sendRefusal(res, body.refusal);
-      const result = await handler({
-        caller: auth.caller,
-        params: route.params,
-        body: body.value,
-        query: query.value,
-        idempotencyKey: key.value,
-        afterSeq: cursor.value,
-        headers: withoutCredentials(headers),
-        signal,
-      } as RuntimeRequestContext<typeof route.operationId>);
-      if (result.kind === 'error') return sendRefusal(res, result);
-      if (result.kind === 'json') return send(res, result.status, result.body);
-      if (result.kind === 'bytes') {
-        res.setHeaders(result.headers).end(result.bytes);
-        return;
-      }
-      streams.add(abort);
-      await sendSse(res, result.frames, signal);
+      // The service calls the operation makes while it answers are the caller's.
+      await withServiceCaller({ ownerId: auth.caller.principal.ownerId }, async () => {
+        const result = await handler({
+          caller: auth.caller,
+          params: route.params,
+          body: body.value,
+          query: query.value,
+          idempotencyKey: key.value,
+          afterSeq: cursor.value,
+          headers: withoutCredentials(headers),
+          signal,
+        } as RuntimeRequestContext<typeof route.operationId>);
+        if (result.kind === 'error') return sendRefusal(res, result);
+        if (result.kind === 'json') return send(res, result.status, result.body);
+        if (result.kind === 'bytes') {
+          const { bytes, headers } = result;
+          res.setHeaders(headers);
+          if (bytes instanceof Uint8Array) return void res.end(bytes);
+          // Without a buffer of its own, which would hold several pieces.
+          await pipeline(Readable.from(bytes, { objectMode: false, highWaterMark: 1 }), res);
+          return;
+        }
+        streams.add(abort);
+        await sendSse(res, result.frames, signal);
+      });
     } catch (error) {
       // The caller went away: nobody is left to answer.
       if (signal.aborted) return void res.destroy();
+      const refusal = serviceCallRefusal(error);
+      if (refusal && !res.headersSent) {
+        const { status, code, message, headers } = refusal;
+        return sendError(res, status, code, message, Object.fromEntries(headers));
+      }
       log.error(`${req.method} ${req.url} failed:`, error);
       if (res.headersSent) {
         res.destroy();

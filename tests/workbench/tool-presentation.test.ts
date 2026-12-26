@@ -153,6 +153,28 @@ describe('material tool presentation', () => {
     expect(presentation.errorText).toBeUndefined();
   });
 
+  it('says how many files a listing has, without the pictures taken out of them', () => {
+    const chips = (toolDetails: Record<string, unknown>, toolArgs = {}) =>
+      presentTool(
+        toolNode({ toolName: 'list_materials', toolState: 'done', toolDetails, toolArgs }),
+      ).chips.map((chip) => chip.label);
+    const file = (materialId: string) => ({ materialId });
+    const picture = { materialId: 'mat_p', derivedFrom: 'mat_a' };
+    expect(chips({ materials: [file('mat_a'), file('mat_b'), picture] })).toEqual(['2 份材料']);
+    expect(chips({ materials: [] })).toEqual(['0 份材料']);
+    // One page of a longer listing.
+    expect(chips({ materials: [file('mat_a')], nextBefore: 'mat_a' })).toEqual(['1+ 份材料']);
+    // Only pictures are left for the next page, which then has no file to count.
+    expect(chips({ materials: [file('mat_a'), picture], nextBefore: 'mat_p' })).toEqual([
+      '1 份材料',
+    ]);
+    expect(chips({ materials: [picture] }, { before: 'mat_p' })).toEqual([]);
+    // The knowledge base is listed by date: files may follow a picture.
+    const library = { scope: 'library', nextBefore: 'mat_p' };
+    expect(chips({ ...library, materials: [file('mat_a'), picture] })).toEqual(['1+ 份材料']);
+    expect(chips({ ...library, materials: [picture] })).toEqual([]);
+  });
+
   it('says a failed parse as a quiet chip on a successful extract or wait', () => {
     const extract = toolNode({
       toolName: 'extract_material',
@@ -602,6 +624,22 @@ describe('material library rows', () => {
     expect(refused.errorText).toBe('Could not move the materials');
     expect(refused.chips).toEqual([]);
   });
+});
+
+describe('a failed tool', () => {
+  it.each(['generate_image', 'web_search', 'clip_audio', 'register_voice', 'import_pptx'])(
+    'says in one sentence that %s failed, and keeps the raw result in the opened card',
+    (toolName) => {
+      const card = presentTool(
+        toolNode({ toolName, toolState: 'failed', toolResultText: 'gateway 524: timed out' }),
+        [],
+        createWorkbenchTranslator('en-US'),
+      );
+      expect(card.errorText).toBeTruthy();
+      expect(card.errorText).not.toContain('gateway');
+      expect(card.hidePayload ?? false).toBe(false);
+    },
+  );
 });
 
 describe('allowlist ↔ presentation reconciliation', () => {

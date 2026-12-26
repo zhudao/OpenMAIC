@@ -10,9 +10,8 @@ runtime/
 ├── main.ts          The process entry
 ├── run.mjs          `pnpm runtime`: starts the build of it
 ├── bundle.mjs       Which build that is; builds again when the sources changed
-├── start.ts         startRuntime({ identity, admission, models, events }): workers + HTTP + connection file
-├── embedded.ts      Transitional: the same HTTP entry inside the web server's process
-├── extensions.ts    The extension point types and their open-source defaults
+├── start.ts         startRuntime({ identity }): workers + HTTP + connection file
+├── extensions.ts    The type of a host's identity
 ├── server/          Transport and authentication
 │   ├── http.ts      Node HTTP listener: authenticate, route, call the handler
 │   ├── request.ts   Reads and checks the body, the query, the Idempotency-Key and the cursor
@@ -24,7 +23,7 @@ runtime/
 │   ├── local-owner.ts  Who the local token acts as
 │   ├── config.ts    Listen address, port, connection file
 │   └── connection-file.ts
-├── handlers/        One module per resource (capabilities, generations, courses, folders, sessions, materials, notifications)
+├── handlers/        One module per resource (capabilities, generations, courses, folders, sessions, materials, renders, notifications)
 └── contract/        The public contract: TypeBox schemas → OpenAPI + TypeScript SDK
     ├── schema/      One module per area
     ├── routes.ts    Every operation: method, path, parameters, body, answer
@@ -43,19 +42,17 @@ it imports the generated SDK and nothing else from here.
 
 The web app is a client too. Its pages use the generated SDK against
 `/api/v1/*`, and the web server forwards those requests to a Runtime over HTTP
-(`lib/server/runtime-forward/`, `app/api/v1/[...path]/route.ts`). There are two
-modes, and the same requests in both:
+(`lib/server/runtime-forward/`, `app/api/v1/[...path]/route.ts`). The web server
+does not start without `OPENMAIC_RUNTIME_URL` and `OPENMAIC_RUNTIME_SERVICE_KEY`:
 
-| `OPENMAIC_RUNTIME_MODE` | The Runtime | Address and key |
-| --- | --- | --- |
-| `embedded` (default) | In the web server's process (`embedded.ts`): the same HTTP entry, on loopback and a free port. The workers are the web server's | Both made up at startup; the service key exists in memory only |
-| `external` | `pnpm runtime`, a process of its own | `OPENMAIC_RUNTIME_URL` and `OPENMAIC_RUNTIME_SERVICE_KEY`; the web server does not start without them |
+- **By default the launcher sets them.** `pnpm dev`, `pnpm start` and the Docker
+  image start the Runtime, then the web server with its address and a key that
+  exists in memory only ([`launcher/`](../launcher/README.md)).
+- **With `OPENMAIC_RUNTIME_URL` in the configuration** they start the web server
+  alone, and the operator runs `pnpm runtime`.
 
-The embedded mode is **transitional** and will be removed before v1.8.0: delete
-`embedded.ts`, its call in `instrumentation.ts`, and the embedded half of
-`lib/server/runtime-forward/endpoint.ts`. Under `next dev` the listener survives
-hot reloads, with the code it started with: restart the dev server after a
-change to `runtime/`.
+Hot reloads of `next dev` do not reach the Runtime: restart it after a change to
+what it runs.
 
 What the forwarder does:
 
@@ -64,17 +61,19 @@ What the forwarder does:
   cookie the resolution mints or renews is on every answer.
 - It passes the contract's operations only, with their own parameters and
   headers (`accept`, `idempotency-key`, `last-event-id`), and the body up to the
-  operation's limit. A command from another site's page is refused (`403`).
+  operation's limit. A `POST` from another site's page is refused (`403`).
 - For a start it also passes the browser's other headers, which a host's
   `authorizeStart` hook reads, except `authorization`, `proxy-authorization`,
   `x-openmaic-principal`, `x-openmaic-key-scope`, hop-by-hop headers and what
   describes the browser's own connection (`host`, `content-length`,
   `content-encoding`, `accept-encoding`, `expect`). For a message to the agent
-  it passes the same without `cookie`, for `authorizeSessionTurn`.
+  and the registration of an upload it passes the same without `cookie`, for
+  `authorizeSessionTurn` and `authorizeUpload`.
 - It answers `503 RUNTIME_UNAVAILABLE` with `Retry-After` while the Runtime
   cannot be reached or refuses the key, and works again as soon as it is back.
 - Streams are passed on as they arrive, and closing the page closes the stream
-  at the Runtime.
+  at the Runtime. A stream also ends within about 30 seconds after the browser is
+  signed out or signed in as another owner.
 
 `/api/generation-runs/*` is **transitional** too: the same routes as before for
 clients written against them, on top of the contract
@@ -84,9 +83,7 @@ The course list, and renaming, moving and deleting courses and folders, go
 through one client, `lib/course-library-client.ts`. It reads every page of the
 list before it answers, and sends a command whose answer was lost once more with
 the same `Idempotency-Key`. Opening and saving a course still use
-`/api/persistence/**` and `/api/stages/{id}/**`. The pages no longer call the
-list, rename, move and delete routes under `/api/stages` and `/api/folders`:
-they stay for pages that were open during an upgrade and for other clients.
+`/api/persistence/**` and `/api/stages/{id}/**`.
 
 A page holds one notification stream (`lib/owner-notifications-client.ts`), and
 the course lists, the open course and the generation that produces it share it.
@@ -95,8 +92,7 @@ An open course that is named reads its snapshot and then only the scenes whose
 closes them again. Only the generation preview holds the event stream of its
 generation instead. Whatever the stream says, each of them also reads at least
 every 30 seconds, which is all that is left while the stream is refused or the
-Runtime is away. The pages no longer call `/api/stages/{id}/manifest`,
-`/freshness` and `/scenes`, which stay for the same reason as above.
+Runtime is away.
 
 ## The build
 
@@ -121,7 +117,9 @@ writes it with esbuild.
 - **Worker threads** are built beside it. Start one as
   `new Worker(join(process.cwd(), 'lib/….mjs'), …)`, which this build and Next's
   both recognize; any other form fails the build.
-- **A host** that starts the Runtime from an entry of its own builds that:
+- **A host's hooks** are in it: `host/server.ts` is part of the start
+  ([Hosting](../packages/docs/content/docs/hosting.mdx#the-host-directory)). A host
+  that passes options to `startRuntime()` starts it from an entry of its own:
   `node scripts/build-runtime.mjs host/main.ts`. `pnpm runtime` then starts it, and
   builds it again when it changed.
 
@@ -158,8 +156,8 @@ resolved with its own identity methods in `x-openmaic-principal` (base64url
 JSON of a contract `Principal`). The runtime trusts that header only together
 with the correct key, and refuses a malformed one.
 
-**One file, several runtimes.** A web server next to `pnpm runtime`, or several
-web servers on one data directory, use the same connection file. They serve the
+**One file, several runtimes.** Several runtimes on one data directory, each next
+to a web server for example, use the same connection file. They serve the
 same database, so any of them will do for a client, and the file always names
 one that runs: a runtime that starts leaves the file of one that answers alone;
 one that stops removes only its own; and every running one checks the file every
@@ -167,20 +165,30 @@ one that stops removes only its own; and every running one checks the file every
 names neither answers nor touched it for 30 seconds (it was killed). A file that
 cannot be written is logged and tried again; it does not stop the runtime.
 
-**Extension points.** `startRuntime({ identity, admission, models, events })`
-takes a host's implementations; each defaults to the open-source one in
-`extensions.ts`. `identity` decides every request that does not carry the
-local token. `admission`, `models` and `events` are typed placeholders that no
-handler consults yet.
+**Extension points.** `startRuntime({ identity })` takes a host's identity,
+which decides every request that does not carry the local token; the default is
+the service key. Everything else a host adds is a hook it registers at startup:
+
+- the [generation run hooks](../packages/docs/content/docs/hosting.mdx#generation-run-hooks)
+  admit a start (`authorizeStart`), surround every execution (`wrapExecution`)
+  and hear how a run went (`onRunEvent`). The session (`authorizeSessionTurn`),
+  upload (`authorizeUpload`) and material (`authorizeMaterial`) hooks are
+  registered with them;
+- the [persistence hooks](../packages/docs/content/docs/hosting.mdx#host-extension-hooks)
+  admit the creation of a course and hear of it (`courses`), add to the library
+  (`library`), admit asset uploads (`beforeAssetAllocate`) and replace the asset
+  byte store (`configureAssetByteStore`).
 
 The generation run hooks (`lib/server/generation-run-hooks`) keep working:
 `authorizeStart` is asked for a start through the kernel too, with the origin
-`generation-runs`. Its `request` carries the caller's headers without
+`generation-runs`, before the transaction that creates the run, which gets the
+`runId` the hook was told. Its `request` carries the caller's headers without
 `authorization` and `x-openmaic-principal`: the transport removes the
 runtime's own credentials before any handler sees the headers.
-`authorizeSessionTurn` is asked before each message to the agent. The hooks are
-registered in the process that is the Runtime: the web server by default,
-`pnpm runtime` in external mode.
+`authorizeSessionTurn` is asked before each message to the agent,
+`authorizeUpload` before an upload is registered. Hooks are
+registered where both processes run them; [Hosting](../packages/docs/content/docs/hosting.mdx#registering-hooks-in-both-processes)
+says which process asks which hook.
 
 Handlers only see a transport-independent context (`server/handler.ts`), so
 another transport can be added without touching them. A stream operation
@@ -192,20 +200,21 @@ defines but no handler serves yet answer `501 NOT_IMPLEMENTED`, and
 ## The contract
 
 Each business area is a resource: `generations`, `courses`, `folders`,
-`sessions`, `materials` with `material-folders`. They follow the same pattern:
+`sessions`, `materials` with `material-folders`, `renders`. They follow the same pattern:
 
 | Operation | Shape |
 | --- | --- |
 | `GET /v1/capabilities` | Contract and runtime versions, enabled features, the caller's principal |
 | Commands | One `POST` per action, each with its own body schema. Every command takes an `Idempotency-Key` header: a key is accepted once, and repeating it answers the original receipt with `duplicate: true`. All commands answer the same `CommandReceipt` (`idempotencyKey`, `duplicate`, `resource`, `seq`, `state`) |
-| `GET /v1/{resource}` | A list: the active generations and the limits on them, the courses, the conversations and the materials in pages, all folders |
+| `GET /v1/{resource}` | A list: the active generations and the limits on them, the courses, the conversations and the materials in pages, all folders, the video exports with whether another one can be made |
 | `GET /v1/{resource}/{id}/snapshot` | The current state, with its sequence number. A folder has none: the list holds all there is |
 | `GET /v1/{resource}/{id}/events?afterSeq=N` | Only for a resource whose changes are events of their own (`generations`, `sessions`). Server-sent events after `N`, a `caught_up` frame, then live events. A cursor behind compacted events gets a `resync` frame |
-| `GET /v1/notifications?afterSeq=N` | One stream per client. It says only which resource changed (`type` + `id`) and its latest `seq`: generations, courses, folders, conversations, materials and material folders. With `tail=true` instead of a cursor it skips the backlog |
+| `GET /v1/notifications?afterSeq=N` | One stream per client. It says only which resource changed (`type` + `id`) and its latest `seq`: generations, courses, folders, conversations, materials, material folders and video exports. With `tail=true` instead of a cursor it skips the backlog |
 
 Errors are `{ "error": { "code", "message" } }` with a stable `code`. The
 Runtime's own codes are listed in `contract/schema/error-codes.ts`, the ones a
-failed generation reports as `errorCode` included; a host may add its own.
+failed generation or a failed run of the agent reports as `errorCode` included; a
+host may add its own.
 `message` is English and for diagnosis: a client chooses what to tell its user
 by the code, and has a general sentence for a code it does not know.
 
@@ -319,11 +328,11 @@ unchanged.
 ### Courses and folders in the contract
 
 `lib/server/courses/access.ts` is the one rule: an owner lists, reads and changes
-its own courses, and lists and reads those the host's `library.list` adds
-(`owned: false`). Any other course, deleted ones included, answers `404
-NOT_FOUND` without saying why. The web routes (`/api/stages/**`,
-`/api/folders/**`) keep their own rules for now and write through the same
-commands.
+its own courses, and lists those the host's `library.list` adds. Whoever knows
+the id of a course may read it (`owned: false`) and learn in it, listed or not:
+reading goes by the same function as the document route the classroom opens a
+course through (`decideDocumentAccess`). Changing another owner's course, and a
+missing or deleted course, answer `404 NOT_FOUND` without saying why.
 
 - **`seq`.** A course's is its document revision, raised by every write of the
   course or a page of it, whoever writes. The snapshot has one per page as well,
@@ -393,6 +402,30 @@ Material folders are not the course folders.
 - **Content** is sent by the Runtime itself, whole and without ranges: images,
   audio and video can be shown in place, anything else is a download. An image
   found in a material has an id of its own and is read as the content of that id.
+
+### Video exports in the contract
+
+The `renders` resource is the owner's exports of a course as MP4
+(`lib/server/render-queue/**`). The project archive is still compiled in the
+browser. `GET /v1/renders` says whether this installation can render at all
+(`RENDER_SERVICE_URL`).
+
+- **An export** is a command that registers the archive, a `PUT` for each part
+  and a command that completes it, which queues the export. From then on it does
+  not need its client. Parts are 8 MiB, except the last, and come in order; one
+  whose answer was lost is sent again and has to be the same. The snapshot says
+  how many were received.
+- **Limits** are those of the deployment (`RENDER_QUEUE_MAX_JOBS`) and of the
+  owner (`RENDER_QUEUE_MAX_JOBS_PER_OWNER`), checked when an export is
+  registered. An owner at its limit gives up an upload it never completed.
+- **`seq`** is raised by the database with every change of the state or the
+  progress. The place in the queue changes without one, since it changes when
+  other owners' exports end: read the snapshot for it.
+- **Content** is the MP4, streamed whole and without ranges. It answers `404`
+  until the export has succeeded, and again after `expiresAt`, when the export
+  itself is removed.
+- **Errors.** `errorCode` says why an export failed. What the render service
+  said about it is only in the server's log and table.
 
 ### Generation runs in the contract
 

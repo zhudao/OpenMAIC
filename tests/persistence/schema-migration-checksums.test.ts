@@ -54,6 +54,13 @@ const SHIPPED: readonly (readonly [
     'd53921614f5337fb5f300e788e037968aa10c6d303a52d1e0b5a493468354834',
   ],
   [
+    'stage-meta',
+    3,
+    'backfill_generation_complete_from_outline',
+    true,
+    'e18d1e887fd0c900a9ed05f5f13ceec088be1b2bc8b9470bfb4cf988443e19bc',
+  ],
+  [
     'owner-merges',
     1,
     'baseline',
@@ -129,6 +136,13 @@ const SHIPPED: readonly (readonly [
     'requeue_unfinished',
     true,
     '967130042f86e29681bca56a01923141af82f5391950bf1b93ee48071f25c3dd',
+  ],
+  [
+    'owner-material',
+    8,
+    'host_attributes',
+    true,
+    '9c0f5a41c8d0180121aadba1b0d2ad37063ed5f0a1e7dbeae6bf7a4e63e6d314',
   ],
   [
     'asset',
@@ -528,6 +542,13 @@ const SHIPPED: readonly (readonly [
     'baseline',
     false,
     'a41e539f575c30beb0276d7479acd37664490f51d5bed0b95c181dfaae6d33c0',
+  ],
+  [
+    'render-jobs',
+    2,
+    'runtime_renders',
+    true,
+    '35b06fb0c891346f74b685997116a84c87ea9c7ec9dc872aeff50b3ed81fd09b',
   ],
   [
     'chatgpt-plan',

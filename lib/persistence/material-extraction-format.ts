@@ -26,6 +26,12 @@ export function extractionFinished(record: Pick<OwnerMaterialRecord, 'extraction
   return libraryExtractionStatus(record.extraction?.status) === 'done';
 }
 
+/** Whether the host refused the material (`authorizeMaterial`). */
+export function extractionRefused(record: Pick<OwnerMaterialRecord, 'extraction'>): boolean {
+  const { extraction } = record;
+  return extraction?.status === 'failed' && extraction.reasonCode === 'refused';
+}
+
 /** What the older format's own error codes mean in terms of the reasons shown today. */
 const CLASSIC_ERROR_REASONS: Record<string, MaterialExtractionReasonCode | undefined> = {
   EXTRACTION_FAILED: undefined,
@@ -39,6 +45,11 @@ const CLASSIC_ERROR_REASONS: Record<string, MaterialExtractionReasonCode | undef
   'no-content': 'no_text_extracted',
   'service-required': 'service_unavailable',
 };
+
+/** Whether the code of a failed extraction is a host's, not one of the extraction itself. */
+export function isHostExtractionCode(errorCode: string): boolean {
+  return !Object.hasOwn(CLASSIC_ERROR_REASONS, errorCode);
+}
 
 /**
  * What anyone but the operator may read of a failed extraction: its reason,
@@ -58,9 +69,7 @@ export function publicExtractionFailure(extraction: OwnerMaterialExtraction): {
       ? CLASSIC_ERROR_REASONS[errorCode]
       : undefined);
   const reasonValues = extractionReasonValuesOf(reasonCode, extraction.reasonValues);
-  const hostMessage = Object.hasOwn(CLASSIC_ERROR_REASONS, errorCode)
-    ? undefined
-    : extraction.error;
+  const hostMessage = isHostExtractionCode(errorCode) ? extraction.error : undefined;
   return {
     ...(reasonCode ? { reasonCode } : {}),
     ...(reasonValues ? { reasonValues } : {}),

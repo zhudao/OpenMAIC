@@ -5,7 +5,6 @@
  * in parts.
  */
 import { Value } from 'typebox/value';
-import { NextRequest } from 'next/server';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { CourseList, CourseScenes, CourseSnapshot, FolderList } from '@/runtime/contract';
@@ -17,7 +16,7 @@ import {
   getOwnerScopedDocumentStore,
   withOwnerDocuments,
 } from '@/lib/server/agent-runtime/owner-scoped-documents';
-import { createGenerationRun } from '@/lib/server/generation/run/store';
+import { createGenerationRun, generateRunId } from '@/lib/server/generation/run/store';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 import { configurePersistenceHooks } from '@/lib/server/persistence-hooks';
 import { resetPersistenceHooksForTests } from '@/lib/server/persistence-hooks/registry';
@@ -201,35 +200,21 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('courses and folders over the Runt
       );
     }
 
-    it('is raised by the web routes and by an agent too', async () => {
-      const cookie = `anonymous_id=${crypto.randomUUID()}`;
-      const ownerId = cookie.replace('anonymous_id=', 'anon:');
-      const call = async (
-        handler: (req: NextRequest, context: never) => Promise<Response>,
-        method: string,
-        id = '',
-        body?: object,
-      ) => {
-        const request = new NextRequest(`http://localhost/api/folders/${id}`, {
-          method,
-          headers: { cookie },
-          body: body && JSON.stringify(body),
-        });
-        const response = await handler(request, { params: Promise.resolve({ id }) } as never);
-        return { status: response.status, body: await response.json() };
-      };
-      const collection = await import('@/app/api/folders/route');
-      const item = await import('@/app/api/folders/[id]/route');
-      const { id } = (await call(collection.POST, 'POST', '', { name: 'Science' })).body.folder;
+    it('is raised by a command that applies and by an agent, not by a refused one', async () => {
+      const ownerId = owner();
+      const client = kernel.as(ownerId);
+      const id = await createFolder(client, 'Science');
       expect(await seqOf(ownerId, id)).toBe(1);
-      expect((await call(collection.POST, 'POST', '', { name: 'science' })).status).toBe(409);
+      expect((await refusal(createFolder(client, 'science'))).status).toBe(409);
       expect(await seqOf(ownerId, id)).toBe(1);
-      await call(item.PATCH, 'PATCH', id, { name: 'Biology' });
+      await client.renameFolder({ id, idempotencyKey: newKey(), body: { name: 'Biology' } });
       expect(await seqOf(ownerId, id)).toBe(2);
-      expect((await kernel.as(ownerId).listFolders()).folders).toMatchObject([{ id, seq: 2 }]);
-      await call(item.DELETE, 'DELETE', id);
+      expect((await client.listFolders()).folders).toMatchObject([{ id, seq: 2 }]);
+      await client.deleteFolder({ id, idempotencyKey: newKey() });
       expect(await seqOf(ownerId, id)).toBe(3);
-      expect((await call(item.DELETE, 'DELETE', id)).status).toBe(404);
+      expect(await refusal(client.deleteFolder({ id, idempotencyKey: newKey() }))).toEqual(
+        NOT_FOUND,
+      );
       expect(await seqOf(ownerId, id)).toBe(3);
 
       const agent = await getBackgroundDocumentStore(ownerId);
@@ -419,7 +404,7 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('courses and folders over the Runt
       expect((await kernel.as(theirs).getCourseSnapshot({ id })).name).toBe('Saved');
     });
 
-    it('anyone else gets the answer of a missing course', async () => {
+    it('whoever knows its id may read it, unlisted, as the document route lets them', async () => {
       const [theirs, stranger] = [owner(), owner()];
       const [id, deleted, unowned] = [await course(theirs), await course(theirs), newKey()];
       await kernel.as(theirs).deleteCourse({ id: deleted, idempotencyKey: newKey() });
@@ -430,7 +415,15 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('courses and folders over the Runt
         [unowned],
       );
       const client = kernel.as(stranger);
-      for (const missing of [id, deleted, unowned, 'course-missing', 'nul \u0000']) {
+      const reader = { ...none, snapshot: 'yes', scenes: 'yes' };
+      expect(await access(client, id)).toEqual(reader);
+      const snapshot = await client.getCourseSnapshot({ id });
+      expect(snapshot).toMatchObject({ owned: false });
+      expect(snapshot).not.toHaveProperty('folderId');
+      // What the host lists says nothing about reading.
+      hostLists(() => []);
+      expect(await access(client, id)).toEqual(reader);
+      for (const missing of [deleted, unowned, 'course-missing', 'nul \u0000']) {
         expect(await access(client, missing)).toEqual(none);
       }
       expect(await access(kernel.as(theirs), deleted)).toEqual(none);
@@ -440,7 +433,7 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('courses and folders over the Runt
         expect(await access(client, missing)).toEqual(none);
       }
       const bodies = await Promise.all(
-        [id, deleted, 'course-missing'].map(async (missing) =>
+        [unowned, deleted, 'course-missing'].map(async (missing) =>
           (await kernel.fetch(stranger, `/v1/courses/${missing}/snapshot`)).text(),
         ),
       );
@@ -494,8 +487,10 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('courses and folders over the Runt
       const client = kernel.as(ownerId);
       let allow = false;
       host({
-        authorizeCreate: async () =>
-          allow ? { allow: true } : { allow: false, message: 'No more courses' },
+        courses: {
+          authorizeCreate: async () =>
+            allow ? { allow: true } : { allow: false, message: 'No more courses' },
+        },
       });
       const command = { idempotencyKey: 'retry', body: { name: 'Later' } };
       expect(await refusal(client.createCourse(command))).toEqual({
@@ -557,7 +552,10 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('courses and folders over the Runt
     const client = kernel.as(ownerId);
     const id = await create(client);
     const limits = { maxActiveRunsPerOwner: 5, maxWaitingRunsPerOwner: 5 };
-    const run = await createGenerationRun(ownerId, { requirement: 'Teach' } as never, limits);
+    const run = await createGenerationRun(ownerId, { requirement: 'Teach' } as never, {
+      id: generateRunId(),
+      ...limits,
+    });
     await kernel.pool.query(
       `UPDATE generation_runs SET stage_id = $2, state = 'generating' WHERE id = $1`,
       [run.id, id],
@@ -796,6 +794,7 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('courses and folders over the Runt
       expect(await refusal(client.createCourse(command))).toEqual(invalid);
       expect(await refusal(client.renameCourse({ ...command, id }))).toEqual(invalid);
     }
+    await client.renameCourse({ id, idempotencyKey: newKey(), body: { name: 'x'.repeat(120) } });
   });
 
   it('does not rename a course a newer release wrote', async () => {

@@ -22,7 +22,7 @@ vi.mock('@/lib/config/feature-flags', () => ({
   isServerPersistenceConfigured: () => false,
   isAgentRuntimeConfigured: () => false,
 }));
-vi.mock('@/lib/server/render-queue/config', () => ({ isRenderDurableQueueEnabled: () => false }));
+vi.mock('@/lib/server/render-service', () => ({ isRenderServiceConfigured: () => false }));
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -41,7 +41,6 @@ it('only requires every configured worker in a managed process', async () => {
 
 it('keeps the deployment data root without the managed preload and rejects TCP migration targets', async () => {
   vi.stubEnv('OPENMAIC_PROCESS_DIR', '/untrusted');
-  vi.stubEnv('OPENMAIC_RUNTIME_MODE', 'external');
   vi.stubEnv('DATABASE_URL', 'postgresql://user@postgres:5432/openmaic');
   expect(serverDataRoot()).toBe(join(process.cwd(), 'data'));
   await expect(migrateLocal(process.env.DATABASE_URL!)).rejects.toThrow(

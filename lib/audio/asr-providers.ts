@@ -162,6 +162,7 @@ import {
   audioProviderFetch,
   createAudioProviderFetch,
 } from '@/lib/server/audio-provider-fetch';
+import { runServiceCall } from '@/lib/server/service-calls/scope';
 
 /**
  * Result of ASR transcription
@@ -186,7 +187,16 @@ export interface ASRTranscriptionResult {
 /**
  * Transcribe audio using specified ASR provider
  */
-export async function transcribeAudio(
+export function transcribeAudio(
+  config: ASRModelConfig,
+  audioBuffer: Buffer | Blob,
+): Promise<ASRTranscriptionResult> {
+  return runServiceCall({ kind: 'asr', purpose: 'transcription' }, () =>
+    transcribeWithProvider(config, audioBuffer),
+  );
+}
+
+async function transcribeWithProvider(
   config: ASRModelConfig,
   audioBuffer: Buffer | Blob,
 ): Promise<ASRTranscriptionResult> {
@@ -233,6 +243,14 @@ export async function transcribeAudio(
       }
       throw new Error(`Unsupported ASR provider: ${config.providerId}`);
   }
+}
+
+// Some compatible servers repeat a language delimiter between segments, even
+// inside a word. Match only the complete delimiter so spoken language names stay intact.
+function compatibleTranscriptText(text: unknown): string {
+  if (typeof text !== 'string') return '';
+  const cleaned = text.replace(/language\s+[A-Za-z]+(?:-[A-Za-z]+)?\s*<asr_text>/g, '');
+  return cleaned === text ? text : cleaned.trim();
 }
 
 /**
@@ -285,7 +303,7 @@ async function transcribeWavOpenAICompatibleASR(
   }
 
   const data = await response.json();
-  return { text: typeof data.text === 'string' ? data.text : '' };
+  return { text: compatibleTranscriptText(data.text) };
 }
 
 async function toAudioBlob(audioBuffer: Buffer | Blob): Promise<Blob> {
@@ -417,7 +435,7 @@ async function transcribeCustomOpenAICompatibleASR(
   // `segments`, `duration`, `usage`) are intentionally ignored so that strict
   // schema validators in the SDK never see them.
   const data = await response.json();
-  return { text: typeof data.text === 'string' ? data.text : '' };
+  return { text: compatibleTranscriptText(data.text) };
 }
 
 /**

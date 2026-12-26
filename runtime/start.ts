@@ -3,19 +3,11 @@
  * workers (`lib/server/instrumentation-node.ts`), then the HTTP listener, and
  * writes the connection file.
  *
- * A host passes its own extension points here; anything it leaves out uses
- * the open-source default (`./extensions.ts`).
+ * A host passes its own identity here (`./extensions.ts`); without one the
+ * service key identifies remote callers.
  */
 import { CONTRACT_VERSION } from '@/runtime/contract';
-import {
-  defaultAdmission,
-  defaultEvents,
-  defaultModels,
-  type RuntimeAdmission,
-  type RuntimeEvents,
-  type RuntimeIdentity,
-  type RuntimeModels,
-} from '@/runtime/extensions';
+import type { RuntimeIdentity } from '@/runtime/extensions';
 import { getCapabilities } from '@/runtime/handlers/capabilities';
 import {
   createCourse,
@@ -54,7 +46,19 @@ import {
   renameMaterialFolder,
   stopMaterialProcessing,
 } from '@/runtime/handlers/materials';
+import { pblReportHandlers } from '@/runtime/handlers/pbl-report';
+import { pblStudyHandlers } from '@/runtime/handlers/pbl-studies';
+import { pblWorkspaceHandlers } from '@/runtime/handlers/pbl-workspace';
 import { streamNotifications } from '@/runtime/handlers/notifications';
+import {
+  cancelRender,
+  completeRender,
+  getRenderContent,
+  getRenderSnapshot,
+  listRenders,
+  putRenderPart,
+  registerRender,
+} from '@/runtime/handlers/renders';
 import {
   answerSessionQuestion,
   cancelSession,
@@ -96,9 +100,6 @@ const log = createLogger('Runtime');
 export interface StartRuntimeOptions {
   /** Who a request comes from when it does not carry the local token. Default: the service key. */
   identity?: RuntimeIdentity;
-  admission?: RuntimeAdmission;
-  models?: RuntimeModels;
-  events?: RuntimeEvents;
   /**
    * Start the background workers in this process (the default). Off only
    * where they already run, such as a test that drives the HTTP listener.
@@ -106,7 +107,8 @@ export interface StartRuntimeOptions {
   workers?: boolean;
   /**
    * What to do when the connection file cannot be made private to this account:
-   * `required` (the default) refuses to start, `optional` goes on without it.
+   * `required` refuses to start, `optional` goes on without it. By default it is
+   * optional next to a web server, whose pages work without the file.
    */
   localClients?: 'required' | 'optional';
   env?: RuntimeEnv;
@@ -122,12 +124,12 @@ export interface RuntimeHandle {
 
 export interface RuntimeExtensions {
   readonly identity: RuntimeIdentity;
-  readonly admission: RuntimeAdmission;
-  readonly models: RuntimeModels;
-  readonly events: RuntimeEvents;
 }
 
 const handlers: HandlerTable = {
+  ...pblReportHandlers,
+  ...pblStudyHandlers,
+  ...pblWorkspaceHandlers,
   getCapabilities,
   listGenerations,
   startGeneration,
@@ -172,6 +174,13 @@ const handlers: HandlerTable = {
   createMaterialFolder,
   renameMaterialFolder,
   deleteMaterialFolder,
+  listRenders,
+  registerRender,
+  putRenderPart,
+  completeRender,
+  cancelRender,
+  getRenderSnapshot,
+  getRenderContent,
   streamNotifications,
 };
 
@@ -198,16 +207,14 @@ export function resolveRuntimeConfiguration(options: StartRuntimeOptions = {}): 
   });
   return {
     listen,
-    extensions: {
-      identity,
-      admission: options.admission ?? defaultAdmission,
-      models: options.models ?? defaultModels,
-      events: options.events ?? defaultEvents,
-    },
+    extensions: { identity },
   };
 }
 
 export async function startRuntime(options: StartRuntimeOptions = {}): Promise<RuntimeHandle> {
+  // Set by launcher/processes.mjs, which starts the web server as well.
+  const launched = !!process.env.OPENMAIC_ENTRY;
+  const { localClients = launched ? 'optional' : 'required' } = options;
   const { listen: config, extensions } = resolveRuntimeConfiguration(options);
 
   if (options.workers !== false) {
@@ -256,7 +263,7 @@ export async function startRuntime(options: StartRuntimeOptions = {}): Promise<R
       contractVersion: CONTRACT_VERSION,
       startedAt: new Date().toISOString(),
     },
-    { requirePrivate: options.localClients !== 'optional' },
+    { requirePrivate: localClients === 'required' },
   ).catch(async (error: unknown) => {
     await listener.close();
     if (error instanceof ConnectionFileNotPrivateError) {
@@ -270,6 +277,9 @@ export async function startRuntime(options: StartRuntimeOptions = {}): Promise<R
       (isLoopbackAddress(address.address) ? '' : ` (bound to ${address.address})`) +
       `; connection file ${config.connectionFile}`,
   );
+
+  // The launcher gives the web server this address.
+  if (launched) process.send?.({ url });
 
   let closing: Promise<void> | undefined;
   const close = (): Promise<void> =>

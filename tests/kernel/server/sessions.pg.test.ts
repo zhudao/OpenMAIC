@@ -106,8 +106,12 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('sessions over the Runtime entry',
         emit('message_update', {
           message: { role: 'assistant', content: [{ type: 'text', text }] },
         }),
-      end: async (status: 'succeeded' | 'failed' = 'succeeded', error?: string) => {
-        await emit('session_end', { status, ...(error ? { error } : {}) });
+      end: async (
+        status: 'succeeded' | 'failed' = 'succeeded',
+        error?: string,
+        errorCode?: string,
+      ) => {
+        await emit('session_end', { status, error, errorCode });
         await store.finishSession(id, worker, { status, error, expectedAttempt: attempt });
       },
     };
@@ -226,7 +230,8 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('sessions over the Runtime entry',
     const client = kernel.as(ownerId);
     const course = await kernel
       .as(other)
-      .createCourse({ idempotencyKey: newKey(), body: { name: 'Private' } });
+      .createCourse({ idempotencyKey: newKey(), body: { name: 'Deleted' } });
+    await kernel.as(other).deleteCourse({ id: course.resource.id, idempotencyKey: newKey() });
     const start = (body: object) =>
       refusal(client.createSession({ idempotencyKey: 'k', body: { text: 'Hi', ...body } }));
     const missing = { status: 404, code: 'COURSE_NOT_FOUND' };
@@ -442,10 +447,10 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('sessions over the Runtime entry',
   it('says why a turn failed', async () => {
     const client = kernel.as(owner());
     const id = await create(client);
-    await (await turn(id)).end('failed', 'The model is gone');
+    await (await turn(id)).end('failed', 'The model is gone', 'PROVIDER_NOT_FOUND');
     expect(await client.getSessionSnapshot({ id })).toMatchObject({
       status: 'failed',
-      error: 'The model is gone',
+      error: { message: 'The model is gone', errorCode: 'PROVIDER_NOT_FOUND' },
       queueWait: false,
     });
   });

@@ -1,6 +1,6 @@
 /**
- * The process-scoped worker of the durable video export queue, started from
- * `instrumentation.ts` when `RENDER_DURABLE_QUEUE=true`.
+ * The process-scoped worker of the durable video export queue, started in the
+ * Runtime when a render service is configured.
  *
  * It follows the generation runner's loop (`lib/server/generation/run/runner.ts`):
  * scan for claimable jobs up to a local concurrency, act on each under a
@@ -13,11 +13,17 @@
  * which also refreshes its progress; when it succeeds its MP4 is copied into
  * the job's namespace of the byte store. A job the render service lost (it
  * answers 404, or stays unreachable past `lostAfterMs`) is sent again from the
- * start until `maxAttempts`, then fails with `render_lost`.
+ * start until `maxAttempts`, then fails with `RENDER_LOST`.
+ *
+ * The render service binds each job to the owner it was submitted under. Here
+ * that is the queue's job id, not the account: the account may change while
+ * the job renders (`lib/persistence/owner-claims.ts`), and who may read a job
+ * is decided by its row.
  */
 import { randomUUID } from 'node:crypto';
 
 import { createLogger } from '@/lib/logger';
+import { isDatabaseConnectionError } from '@/lib/persistence/database-connection';
 import { proxyFetch } from '@/lib/server/proxy-fetch';
 import {
   getRenderServiceCapability,
@@ -32,7 +38,7 @@ import {
   renderPartsBody,
   RenderPartCorruptError,
   RenderPartStoreError,
-  writeRenderParts,
+  writeRenderOutput,
 } from './bytes';
 import { renderQueueConfig, type RenderQueueConfig } from './config';
 import {
@@ -56,6 +62,7 @@ import {
   takeFinishedRenderInputs,
   undoRenderJobDispatch,
   type ClaimedRenderJob,
+  type RenderJob,
 } from './store';
 
 const log = createLogger('RenderQueueRunner');
@@ -130,14 +137,14 @@ async function acceptingTarget(): Promise<string | null> {
 async function cancelAtRender(
   target: string,
   renderJobId: string,
-  ownerId: string,
+  jobId: string,
 ): Promise<boolean> {
   try {
     const response = await proxyFetch(
       `${target}/owner-bound/render/${encodeURIComponent(renderJobId)}`,
       {
         method: 'DELETE',
-        headers: renderServiceOwnerHeaders(ownerId),
+        headers: renderServiceOwnerHeaders(jobId),
         signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
       },
     );
@@ -150,6 +157,23 @@ async function cancelAtRender(
     log.warn(`job ${renderJobId}: cancel at render service failed`, error);
   }
   return false;
+}
+
+/** The render service's form around the archive; a job of an earlier version has it stored. */
+function requestFrame({ id, options, inputContentType }: RenderJob) {
+  if (!options) return { contentType: inputContentType, head: '', tail: '' };
+  const boundary = `openmaic-${id}`;
+  const field = (disposition: string, rest: string) =>
+    `--${boundary}\r\nContent-Disposition: form-data; ${disposition}\r\n${rest}`;
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    head:
+      field('name="fps"', `\r\n${options.fps}\r\n`) +
+      field('name="quality"', `\r\n${options.quality}\r\n`) +
+      field('name="format"', '\r\nmp4\r\n') +
+      field('name="project"; filename="project.zip"', 'Content-Type: application/zip\r\n\r\n'),
+    tail: `\r\n--${boundary}--\r\n`,
+  };
 }
 
 /**
@@ -172,13 +196,14 @@ async function dispatch(
   if (attempt === null) return { outcome: 'lease_lost' };
   if (attempt === 'limit') {
     log.warn(`job ${job.id}: sent ${maxAttempts} times without a recorded result; failing`);
-    await failRenderJob(lease, 'render_lost', 'The render service lost the job');
+    await failRenderJob(lease, 'RENDER_LOST', 'The render service lost the job');
     return { outcome: 'failed' };
   }
   let corrupt = false;
   // The render service creates a job only after reading the whole archive: a
   // dispatch whose body was not read to the end certainly created none.
   let sentWhole = false;
+  const { contentType, ...frame } = requestFrame(job);
   let response: Response;
   try {
     response = await proxyFetch(`${target}/owner-bound/render`, {
@@ -186,6 +211,7 @@ async function dispatch(
       body: renderPartsBody(
         input,
         job.inputParts,
+        frame,
         (error) => {
           corrupt = error instanceof RenderPartCorruptError;
         },
@@ -195,19 +221,23 @@ async function dispatch(
       ),
       duplex: 'half',
       headers: {
-        'content-type': job.inputContentType,
+        'content-type': contentType,
         // One admission identity per job: the per-owner limit is enforced when
         // the job is queued, so the render service's per-identity limit must
         // not hold back jobs of different owners behind one address.
         'x-openmaic-client': `render-queue:${job.id}`,
-        ...renderServiceOwnerHeaders(job.ownerId),
+        ...renderServiceOwnerHeaders(job.id),
       },
       signal: AbortSignal.any([signal, AbortSignal.timeout(DISPATCH_TIMEOUT_MS)]),
     } as RequestInit);
   } catch (error) {
     if (corrupt) {
       // A job whose archive is gone can never render.
-      await failRenderJob(lease, 'input_unavailable', 'The export archive is no longer available');
+      await failRenderJob(
+        lease,
+        'CONTENT_UNAVAILABLE',
+        'The export archive is no longer available',
+      );
       return { outcome: 'failed' };
     }
     log.warn(`job ${job.id}: dispatch to render service failed`, error);
@@ -234,7 +264,7 @@ async function dispatch(
       return { outcome: 'cancelled', renderJobId: data.jobId };
     }
     // Taken over meanwhile: this accepted job duplicates one the new holder sends.
-    await cancelAtRender(target, data.jobId, job.ownerId);
+    await cancelAtRender(target, data.jobId, job.id);
     return { outcome: 'lease_lost' };
   }
   if (response.status === 429 || response.status === 503) {
@@ -246,7 +276,7 @@ async function dispatch(
   // would hold up every job queued behind this one.
   const detail = typeof data.error === 'string' ? data.error : 'The render service refused';
   log.warn(`job ${job.id}: render service answered ${response.status} to a dispatch`);
-  await failRenderJob(lease, 'render_rejected', detail);
+  await failRenderJob(lease, 'RENDER_REJECTED', detail);
   return { outcome: 'failed' };
 }
 
@@ -293,7 +323,7 @@ async function collect(
       {
         method: 'GET',
         redirect: 'manual',
-        headers: renderServiceOwnerHeaders(job.ownerId),
+        headers: renderServiceOwnerHeaders(job.id),
         signal: controller.signal,
       },
     );
@@ -305,7 +335,7 @@ async function collect(
       if (response.status >= 300 && response.status < 400) {
         await failRenderJob(
           lease,
-          'render_output_redirect',
+          'RENDER_FAILED',
           'The render service answered the download with a redirect, which is not supported',
         );
         return 'failed';
@@ -313,11 +343,9 @@ async function collect(
       if (response.status === 404 && isRenderOwnerBoundResponse(response)) return 'missing';
       return 'retry';
     }
-    const total = await writeRenderParts(
+    const total = await writeRenderOutput(
       job.id,
-      'output',
       response.body as unknown as AsyncIterable<Uint8Array>,
-      Number.POSITIVE_INFINITY,
       (part, totalBytes, queryable) => recordRenderOutputPart(lease, part, totalBytes, queryable),
     );
     if (total === null) return 'refused';
@@ -344,7 +372,7 @@ async function lost(claim: ClaimedRenderJob, attempt: number, config: RenderQueu
     return (await requeueRenderJob(claim.lease)) ? 'requeued' : 'lease_lost';
   }
   log.warn(`job ${claim.job.id}: lost by the render service ${attempt} times; failing`);
-  await failRenderJob(claim.lease, 'render_lost', 'The render service lost the job');
+  await failRenderJob(claim.lease, 'RENDER_LOST', 'The render service lost the job');
   return 'failed';
 }
 
@@ -382,12 +410,14 @@ export async function runClaimedRenderJob(
           if (!dispatching) local.abort();
         }
       })
-      .catch((error) => log.warn(`job ${job.id}: heartbeat failed`, error));
+      .catch((error) => {
+        if (!isDatabaseConnectionError(error)) log.warn(`job ${job.id}: heartbeat failed`, error);
+      });
   }, config.heartbeatIntervalMs);
   heartbeat.unref?.();
 
   const endCancelled = async (target: string | null, renderJobId: string | null) => {
-    if (target && renderJobId && !(await cancelAtRender(target, renderJobId, job.ownerId))) {
+    if (target && renderJobId && !(await cancelAtRender(target, renderJobId, job.id))) {
       // Kept with its render_job_id and this lease: another claim retries
       // the cancel once the lease goes stale.
       return 'cancel_pending' as const;
@@ -439,7 +469,7 @@ export async function runClaimedRenderJob(
           `${target}/owner-bound/render/${encodeURIComponent(renderJobId)}`,
           {
             method: 'GET',
-            headers: renderServiceOwnerHeaders(job.ownerId),
+            headers: renderServiceOwnerHeaders(job.id),
             signal: AbortSignal.any([signal, AbortSignal.timeout(STATUS_TIMEOUT_MS)]),
           },
         );
@@ -495,11 +525,7 @@ export async function runClaimedRenderJob(
       }
       if (status === 'failed' || status === 'cancelled') {
         const message = typeof data.error === 'string' ? data.error : `Render ${status}`;
-        await failRenderJob(
-          lease,
-          status === 'failed' ? 'render_failed' : 'render_cancelled',
-          message,
-        );
+        await failRenderJob(lease, 'RENDER_FAILED', message);
         return 'failed';
       }
     }
@@ -621,7 +647,7 @@ export function startRenderQueueRunner(
         }
       } while (rescan && !stopping);
     } catch (error) {
-      log.error('claim scan failed', error);
+      if (!isDatabaseConnectionError(error)) log.error('claim scan failed', error);
     } finally {
       scanning = false;
     }

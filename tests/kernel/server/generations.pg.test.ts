@@ -31,7 +31,6 @@ import {
 } from '@/lib/server/generation/run/store';
 import { hasAgentEventWakeupSubscriber } from '@/lib/server/agent-runtime/event-notify-bus';
 import { setDeploymentConfigForTests } from '@/lib/server/model-config/runtime';
-import { setEmbeddedEndpoint } from '@/lib/server/runtime-forward/endpoint';
 import { Value } from 'typebox/value';
 
 import { uploadMaterial } from '../../server/materials/_upload';
@@ -233,6 +232,7 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('generations over the Runtime entr
       expect(
         await refusal(client.startGeneration({ idempotencyKey: 'other', body })),
       ).toMatchObject({ status: 429, code: 'ACTIVE_RUN_LIMIT' });
+      expect(authorizeStart).toHaveBeenCalledTimes(1);
       authorizeStart.mockImplementation(async () => {
         throw new Error('must not be asked again');
       });
@@ -250,6 +250,49 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('generations over the Runtime entr
       expect(await runCount(id)).toBe(1);
     });
 
+    it('asks the host about both of two starts at once with one key, and creates one run', async () => {
+      const id = owner();
+      const client = kernel.as(id);
+      const announced: string[] = [];
+      let bothAsked!: () => void;
+      const asked = new Promise<void>((resolve) => (bothAsked = resolve));
+      configureGenerationRunHooks({
+        name: 'host',
+        authorizeStart: async ({ runId }) => {
+          if (announced.push(runId) === 2) bothAsked();
+          await asked;
+          return { allow: true };
+        },
+      });
+      const start = () => client.startGeneration({ idempotencyKey: 'k', body });
+      const receipts = await Promise.all([start(), start()]);
+      expect(new Set(announced).size).toBe(2);
+      expect(receipts.map(({ duplicate }) => duplicate).sort()).toEqual([false, true]);
+      expect(receipts[0]!.resource).toEqual(receipts[1]!.resource);
+      expect(announced).toContain(receipts[0]!.resource.id);
+      expect(await runCount(id)).toBe(1);
+    });
+
+    it('does not refuse a start whose key was accepted while the host was asked', async () => {
+      const id = owner();
+      const client = kernel.as(id);
+      const start = () => client.startGeneration({ idempotencyKey: 'k', body });
+      let accepted: Awaited<ReturnType<typeof start>> | undefined;
+      let calls = 0;
+      configureGenerationRunHooks({
+        name: 'host',
+        authorizeStart: async () => {
+          calls += 1;
+          if (calls === 2) return { allow: true };
+          accepted = await start();
+          return { allow: false, status: 402, code: 'QUOTA_USED_UP', message: 'Used up' };
+        },
+      });
+      expect(await start()).toEqual({ ...accepted, duplicate: true });
+      expect(calls).toBe(2);
+      expect(await runCount(id)).toBe(1);
+    });
+
     it('repeats a start whose material is gone since', async () => {
       const account = owner();
       const materialId = await uploadMaterial(account, 'notes.md', '# Notes');
@@ -264,6 +307,19 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('generations over the Runtime entr
       expect(
         await refusal(client.startGeneration({ idempotencyKey: 'k2', body: input })),
       ).toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+    });
+
+    it('starts no course from a file the host refused', async () => {
+      const account = owner();
+      const materialId = await uploadMaterial(account, 'notes.md', '# Notes');
+      await kernel.pool.query('UPDATE owner_material SET extraction = $2 WHERE id = $1', [
+        materialId,
+        { status: 'failed', reasonCode: 'refused', retryable: false },
+      ]);
+      const start = { idempotencyKey: 'k', body: { ...body, materialIds: [materialId] } };
+      const refused = await refusal(kernel.as(account).startGeneration(start));
+      expect(refused).toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+      expect(refused.message).toContain('cannot be used');
     });
 
     it('does not use a key up on a refused start', async () => {
@@ -416,7 +472,8 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('generations over the Runtime entr
       const cookie = '7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d';
       const client = kernel.as(`anon:${cookie}`);
       const { resource } = await client.startGeneration({ idempotencyKey: 'start', body });
-      setEmbeddedEndpoint({ url: kernel.connection.url, serviceKey: SERVICE_KEY });
+      vi.stubEnv('OPENMAIC_RUNTIME_URL', kernel.connection.url);
+      vi.stubEnv('OPENMAIC_RUNTIME_SERVICE_KEY', SERVICE_KEY);
       const { DELETE } = await import('@/app/api/generation-runs/[id]/route');
       const discard = (key?: string) =>
         DELETE(
