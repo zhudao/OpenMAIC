@@ -63,6 +63,8 @@ export const RUNTIME_FEATURES = [
   'sessions',
   'materials',
   'renders',
+  'imports',
+  'exports',
   'notifications',
   'classroom-chats',
   'profile',

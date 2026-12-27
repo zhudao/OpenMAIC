@@ -66,6 +66,10 @@ describe('embedded persistence route', () => {
       ...(await importOriginal<object>()),
       ensurePlanAccountSignInSchema: vi.fn().mockResolvedValue(undefined),
     }));
+    vi.doMock('@/lib/persistence/owner-profiles', async (importOriginal) => ({
+      ...(await importOriginal<object>()),
+      ensureOwnerProfileSchema: vi.fn().mockResolvedValue(undefined),
+    }));
   });
 
   it('returns a clear 404 when DATABASE_URL is unset', async () => {
@@ -1023,7 +1027,7 @@ describe('embedded persistence route', () => {
     };
 
     const put = await handlePersistenceRequest(
-      new Request('http://localhost/api/persistence/documents/stage%2Fslash', {
+      new Request('http://localhost/api/persistence/assets/stage%2Fslash/content', {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ hello: 'world' }),
@@ -1036,7 +1040,7 @@ describe('embedded persistence route', () => {
     await expect(put.json()).resolves.toEqual({ echoed: { hello: 'world' } });
 
     const del = await handlePersistenceRequest(
-      new Request('http://localhost/api/persistence/documents/stage%2Fslash', {
+      new Request('http://localhost/api/persistence/assets/stage%2Fslash', {
         method: 'DELETE',
       }),
       { poolFactory: () => pool as never },

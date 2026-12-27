@@ -123,7 +123,15 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('a course through the runtime proc
       'folders',
       'materials',
       'renders',
+      'imports',
+      'exports',
+      'model-settings',
+      'agents',
+      'usage',
       'notifications',
+      'profile',
+      'preferences',
+      'speech',
     ]);
 
     // One notification stream for the whole test, ended by the runtime's exit.

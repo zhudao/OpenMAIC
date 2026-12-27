@@ -76,6 +76,7 @@ import { OwnerSessionClient } from '@/lib/workbench/owner-session-client';
 import { useRunningSessions } from '@/lib/workbench/running-sessions';
 import { useAgentBuildingCourse } from '@/lib/workbench/use-agent-building-course';
 import { resolveCourseChatBootstrap } from '@/lib/workbench/course-chat-bootstrap';
+import type { MessageCommand } from '@/lib/workbench/session-client';
 import { startConversationWithFirstMessage } from '@/lib/workbench/first-message-session';
 import { createdCourseTabsToOpen } from '@/lib/workbench/created-course-tabs';
 import {
@@ -182,6 +183,7 @@ import {
   hostPageItems,
   shellDestination,
   useClassroomHref,
+  useIsHidden,
   useWorkbenchShellExtensions,
 } from '@/lib/workbench/shell-extensions';
 import type { MaterialSeed, MaterialSeedTarget } from '@/components/workbench/compose-extras';
@@ -233,6 +235,7 @@ function WorkspaceShellController({ initialPanes }: { readonly initialPanes: Wor
   const { t } = useI18n();
   const navigation = useWorkspacePaneNavigation(initialPanes);
   const shellExtensions = useWorkbenchShellExtensions();
+  const libraryHidden = useIsHidden('library');
   const newSessionView = shellDestination(shellExtensions, 'newSessionView')?.id;
   // Without a valid creation page the default composer must remain reachable.
   const homeView = newSessionView && shellDestination(shellExtensions, 'homeView')?.id;
@@ -1094,6 +1097,19 @@ function WorkspaceShellController({ initialPanes }: { readonly initialPanes: Wor
     [closeCourse, courses],
   );
 
+  const { onRemoveCourse } = shellExtensions;
+  /** The same for another owner's course the host takes off the list. */
+  const handleCourseRemoved = async (courseId: string) => {
+    try {
+      await onRemoveCourse?.(courseId);
+    } catch {
+      toast.error(t('workspace.coursesPage.removeFailed'));
+      return;
+    }
+    closeCourse(courseId);
+    await courses.reload();
+  };
+
   /**
    * Back to the bare workspace: both panes dropped, the composer refocused.
    *
@@ -1135,8 +1151,12 @@ function WorkspaceShellController({ initialPanes }: { readonly initialPanes: Wor
     tourPending &&
     (tourRunning || (render.home && tourFits && guideSettled));
   const currentTourSteps = useMemo(
-    () => TOUR_STEPS.filter((step) => !step.needsGuide || !!guideCourseId),
-    [guideCourseId],
+    () =>
+      TOUR_STEPS.filter(
+        (step) =>
+          (!step.needsGuide || !!guideCourseId) && !(step.id === 'library' && libraryHidden),
+      ),
+    [guideCourseId, libraryHidden],
   );
   // Fixed while the tour is up: a guide course arriving mid-tour (a later
   // retry of a failed seed) must not renumber the steps under the reader.
@@ -1729,6 +1749,7 @@ function WorkspaceShellController({ initialPanes }: { readonly initialPanes: Wor
               : {}),
             start: async (message: {
               readonly text: string;
+              readonly command?: MessageCommand;
               readonly materials: readonly WorkbenchMaterial[];
               readonly elementRefs: readonly ElementRef[];
               readonly courseRefs: readonly CourseRef[];
@@ -2228,6 +2249,7 @@ function WorkspaceShellController({ initialPanes }: { readonly initialPanes: Wor
         <>
           <WorkspaceMobileBar
             isHome={render.home}
+            isMy={render.view === WORKSPACE_MY_VIEW}
             onOpenMenu={() => setMobileNavOpen(true)}
             onGoHome={goHome}
             onNewSession={openNewSession}
@@ -2517,6 +2539,7 @@ function WorkspaceShellController({ initialPanes }: { readonly initialPanes: Wor
             pendingRuns={pendingRuns}
             onOpenCourse={browseCourse}
             onDeleteCourse={handleCourseDeleted}
+            onRemoveCourse={onRemoveCourse && handleCourseRemoved}
             onMakeCourse={newSessionView ? openNewSession : goHome}
             onDiscardRun={discardPendingRun}
           />

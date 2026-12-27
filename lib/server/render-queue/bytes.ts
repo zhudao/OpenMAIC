@@ -12,7 +12,14 @@ import type { AssetByteStore } from '@openmaic/storage/asset/pg';
 import { resolveConfiguredAssetByteStore } from '@/lib/persistence/asset-byte-store';
 import { RENDER_PART_BYTES } from '@/runtime/contract/schema/renders';
 
-import { renderQueuePersistence, type Queryable, type RenderJobPart } from './store';
+import {
+  readRenderJobOutputParts,
+  renderQueuePersistence,
+  resetRenderJobOutput,
+  type Queryable,
+  type RenderJobLease,
+  type RenderJobPart,
+} from './store';
 
 type Hash = Parameters<AssetByteStore['write']>[0];
 
@@ -168,18 +175,54 @@ export async function writeRenderOutput(
   return total;
 }
 
-/** Read the parts back in order, checking each against its recorded hash and size. */
+/**
+ * Delete the output an earlier, interrupted attempt stored, with the list of
+ * its parts, in one transaction. False once the lease or job is gone.
+ */
+export async function clearRenderOutput(lease: RenderJobLease): Promise<boolean> {
+  const { withTransaction } = await renderQueuePersistence();
+  return withTransaction(async (tx) => {
+    const stored = await readRenderJobOutputParts(lease, tx);
+    if (stored === null) return false;
+    if (stored.length === 0) return true;
+    await deleteRenderParts(await renderJobBytes(tx, lease.jobId, 'output'), stored);
+    return resetRenderJobOutput(lease, tx);
+  });
+}
+
+/** Read one part back, checked against its recorded hash and size. */
+export async function readRenderPart(
+  store: AssetByteStore,
+  part: RenderJobPart,
+): Promise<Uint8Array> {
+  if (!/^sha256-[a-f0-9]{64}$/.test(part.hash)) throw new RenderPartCorruptError();
+  const data = await store.read(part.hash as Hash);
+  if (!data || data.byteLength !== part.bytes || hashOf(data) !== part.hash) {
+    throw new RenderPartCorruptError();
+  }
+  return data;
+}
+
+/** Read the parts back in order. */
 export async function* readRenderParts(
   store: AssetByteStore,
   recorded: readonly RenderJobPart[],
 ): AsyncGenerator<Uint8Array> {
+  for (const part of recorded) yield await readRenderPart(store, part);
+}
+
+/** Read the bytes of a range: only the parts it touches. */
+export async function* readRenderRange(
+  store: AssetByteStore,
+  recorded: readonly RenderJobPart[],
+  { start, end }: { start: number; end: number },
+): AsyncGenerator<Uint8Array> {
+  let offset = 0;
   for (const part of recorded) {
-    if (!/^sha256-[a-f0-9]{64}$/.test(part.hash)) throw new RenderPartCorruptError();
-    const data = await store.read(part.hash as Hash);
-    if (!data || data.byteLength !== part.bytes || hashOf(data) !== part.hash) {
-      throw new RenderPartCorruptError();
-    }
-    yield data;
+    const from = Math.max(start - offset, 0);
+    const to = Math.min(end - offset, part.bytes);
+    offset += part.bytes;
+    if (from < to) yield (await readRenderPart(store, part)).subarray(from, to);
   }
 }
 

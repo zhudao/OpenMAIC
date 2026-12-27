@@ -33,6 +33,7 @@ import {
 } from '@/lib/server/render-service';
 
 import {
+  clearRenderOutput,
   deleteRenderParts,
   renderJobBytes,
   renderPartsBody,
@@ -51,12 +52,10 @@ import {
   heartbeatRenderJob,
   markRenderJobDispatched,
   recordCancelledRenderJob,
-  readRenderJobOutputParts,
   recordRenderOutputPart,
   releaseRenderJob,
   renderQueuePersistence,
   requeueRenderJob,
-  resetRenderJobOutput,
   succeedRenderJob,
   takeExpiredRenderJobs,
   takeFinishedRenderInputs,
@@ -297,18 +296,9 @@ async function collect(
   signal: AbortSignal,
 ): Promise<'stored' | 'missing' | 'retry' | 'store_retry' | 'failed' | 'refused'> {
   const { job, lease } = claim;
-  // Parts of an earlier, interrupted copy (or an earlier dispatch) go first,
-  // with the list, in one transaction.
+  // Parts of an earlier, interrupted copy (or an earlier dispatch) go first.
   try {
-    const { withTransaction } = await renderQueuePersistence();
-    const cleared = await withTransaction(async (tx) => {
-      const stored = await readRenderJobOutputParts(lease, tx);
-      if (stored === null) return false;
-      if (stored.length === 0) return true;
-      await deleteRenderParts(await renderJobBytes(tx, job.id, 'output'), stored);
-      return resetRenderJobOutput(lease, tx);
-    });
-    if (!cleared) return 'refused';
+    if (!(await clearRenderOutput(lease))) return 'refused';
   } catch (error) {
     log.warn(`job ${job.id}: clearing an earlier copy failed; retrying`, error);
     return 'store_retry';
@@ -537,7 +527,8 @@ export async function runClaimedRenderJob(
 }
 
 /**
- * End abandoned uploads, delete finished jobs' inputs, and drop expired jobs
+ * For exports and imports alike, called by the runner of the imports: end
+ * abandoned uploads, delete finished jobs' inputs, and drop expired jobs
  * with their MP4s. Each batch is taken by the statement that changes the rows
  * (so a resumed upload or late write cannot race it) and its PostgreSQL parts
  * are deleted in the same transaction; an object store keeps its parts (see
@@ -656,10 +647,6 @@ export function startRenderQueueRunner(
   const config = configNow();
   const timer = setInterval(() => void scan(), config.scanIntervalMs);
   timer.unref?.();
-  const sweep = () =>
-    void sweepRenderJobs(configNow()).catch((error) => log.warn('render job sweep failed', error));
-  const sweepTimer = setInterval(sweep, config.sweepIntervalMs);
-  sweepTimer.unref?.();
   void scan();
   log.info(
     `render queue runner ${workerId} started (scan=${config.scanIntervalMs}ms, ` +
@@ -673,7 +660,6 @@ export function startRenderQueueRunner(
       stopping = true;
       if (runnerState[RUNNER_KEY] === handle) delete runnerState[RUNNER_KEY];
       clearInterval(timer);
-      clearInterval(sweepTimer);
       for (const execution of running.values()) execution.abort.abort();
       const deadline = Date.now() + (stopOptions?.timeoutMs ?? 15_000);
       while ((running.size > 0 || scanning) && Date.now() < deadline) {
