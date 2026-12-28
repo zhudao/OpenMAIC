@@ -23,7 +23,7 @@ runtime/
 │   ├── local-owner.ts  Who the local token acts as
 │   ├── config.ts    Listen address, port, connection file
 │   └── connection-file.ts
-├── handlers/        One module per resource (capabilities, generations, courses, folders, sessions, materials, renders, imports, exports, model settings, sandbox settings, skills, agents, usage, notifications, profile and preferences)
+├── handlers/        One module per resource (capabilities, generations, courses, folders, sessions, materials, imports, exports, model settings, sandbox settings, skills, agents, usage, plans, notifications, profile and preferences)
 └── contract/        The public contract: TypeBox schemas → OpenAPI + TypeScript SDK
     ├── schema/      One module per area
     ├── routes.ts    Every operation: method, path, parameters, body, answer
@@ -61,10 +61,11 @@ What the forwarder does:
   cookie the resolution mints or renews is on every answer.
 - It passes the contract's operations only, with their own parameters and
   headers (`accept`, `idempotency-key`, `last-event-id`), and the body up to the
-  operation's limit. A `POST` from another site's page is refused (`403`).
+  operation's limit. A `POST` from another site's page is refused (`403`),
+  and so is reading a plan or its shop, which spends the owner's credential.
 - For a start, a confirmed outline and a Retry it also passes the browser's other headers, which a host's
   `authorizeStart` hook reads, except `authorization`, `proxy-authorization`,
-  `x-openmaic-principal`, `x-openmaic-key-scope`, hop-by-hop headers and what
+  `x-openmaic-principal`, hop-by-hop headers and what
   describes the browser's own connection (`host`, `content-length`,
   `content-encoding`, `accept-encoding`, `expect`). For a message to the agent
   and the registration of an upload it passes the same without `cookie`, for
@@ -75,9 +76,8 @@ What the forwarder does:
   at the Runtime. A stream also ends within about 30 seconds after the browser is
   signed out or signed in as another owner.
 
-`/api/generation-runs/*` is **transitional** too: the same routes as before for
-clients written against them, on top of the contract
-(`lib/server/runtime-forward/legacy-runs.ts`, which lists what differs).
+The headless `POST /api/generate-classroom` and its poll call the Runtime too, and
+answer in an envelope of their own (`lib/server/generate-classroom-job.ts`).
 
 The course list, and renaming, moving and deleting courses and folders, go
 through one client, `lib/course-library-client.ts`. It reads every page of the
@@ -221,7 +221,7 @@ defines but no handler serves yet answer `501 NOT_IMPLEMENTED`, and
 ## The contract
 
 Each business area is a resource: `generations`, `courses`, `folders`,
-`sessions`, `materials` with `material-folders`, `renders`, `imports`, `exports`, `skills`, `agents`,
+`sessions`, `materials` with `material-folders`, `imports`, `exports`, `skills`, `agents`,
 `profile` and `preferences`. They follow the same pattern
 ([speech](#speech-in-the-contract) keeps nothing and does not), except that an owner has one
 `profile` and one `preferences`: `GET /v1/profile` answers it whole, and
@@ -231,11 +231,11 @@ Each business area is a resource: `generations`, `courses`, `folders`,
 | --- | --- |
 | `GET /v1/capabilities` | Contract and runtime versions, enabled features, the caller's principal |
 | Commands | One `POST` per action, each with its own body schema. Every command takes an `Idempotency-Key` header: a key is accepted once, and repeating it answers the original receipt with `duplicate: true`. An edit of a course is the exception (see below). All commands answer the same `CommandReceipt` (`idempotencyKey`, `duplicate`, `resource`, `seq`, `state`) |
-| `GET /v1/{resource}` | A list: the active generations and the limits on them, the courses, the conversations and the materials in pages, all folders, skills and agents, the video exports with whether another one can be made |
+| `GET /v1/{resource}` | A list: the active generations and the limits on them, the courses, the conversations and the materials in pages, all folders, skills and agents, exports with video availability |
 | `GET /v1/{resource}/{id}/snapshot` | The current state, with its sequence number. A folder and an agent have none: the list holds all there is. Nor has a skill: `GET /v1/skills/{id}` answers its text |
 | `GET /v1/{resource}/{id}/events?afterSeq=N` | Only for a resource whose changes are events of their own (`generations`, `sessions`). Server-sent events after `N`, a `caught_up` frame, then live events. A cursor behind compacted events gets a `resync` frame |
 | `PUT /v1/{resource}/{id}/…` | Stores its body under its path: the part of a file, a learner's position. The same request again changes nothing, so it needs no key, and the last one sent stands |
-| `GET /v1/notifications?afterSeq=N` | One stream per client. It says only which resource changed (`type` + `id`) and its latest `seq`: generations, courses, folders, conversations, materials, material folders, video exports, the model settings, skills, agents, the profile and the preferences. With `tail=true` instead of a cursor it skips the backlog |
+| `GET /v1/notifications?afterSeq=N` | One stream per client. It says only which resource changed (`type` + `id`) and its latest `seq`: generations, courses, folders, conversations, materials, material folders, exports, the model settings, skills, agents, the profile and the preferences. With `tail=true` instead of a cursor it skips the backlog |
 
 Errors are `{ "error": { "code", "message" } }` with a stable `code`. The
 Runtime's own codes are listed in `contract/schema/error-codes.ts`, the ones a
@@ -463,35 +463,11 @@ Material folders are not the course folders.
   audio and video can be shown in place, anything else is a download. An image
   found in a material has an id of its own and is read as the content of that id.
 
-### Video exports in the contract
-
-The `renders` resource is the owner's exports of a course as MP4
-(`lib/server/render-queue/**`). The project archive is still compiled in the
-browser. `GET /v1/renders` says whether this installation can render at all
-(`RENDER_SERVICE_URL`).
-
-- **An export** is a command that registers the archive, a `PUT` for each part
-  and a command that completes it, which queues the export. From then on it does
-  not need its client. Parts are 8 MiB, except the last, and come in order; one
-  whose answer was lost is sent again and has to be the same. The snapshot says
-  how many were received.
-- **Limits** are those of the deployment (`RENDER_QUEUE_MAX_JOBS`) and of the
-  owner (`RENDER_QUEUE_MAX_JOBS_PER_OWNER`), checked when an export is
-  registered. An owner at its limit gives up an upload it never completed.
-- **`seq`** is raised by the database with every change of the state or the
-  progress. The place in the queue changes without one, since it changes when
-  other owners' exports end: read the snapshot for it.
-- **Content** is the MP4, streamed whole and without ranges. It answers `404`
-  until the export has succeeded, and again after `expiresAt`, when the export
-  itself is removed.
-- **Errors.** `errorCode` says why an export failed. What the render service
-  said about it is only in the server's log and table.
-
 ### Course imports in the contract
 
 The `imports` resource turns a course package (`.maic.zip`) or a PowerPoint file
-into a course of the owner (`lib/server/course-import/**`). It is uploaded and
-queued like a video export, and kept in the same table.
+into a course of the owner (`lib/server/course-import/**`). It is uploaded in 8 MiB parts and
+queued in the same table as exports.
 
 - **One course or none.** The course is created in the transaction that ends the
   import, under the id of the import, and appears in `courseId`. An import that
@@ -514,13 +490,16 @@ queued like a video export, and kept in the same table.
 
 The `exports` resource makes a file of a course (`lib/server/course-export/**`).
 There is nothing to upload: `POST /v1/courses/{id}/exports` names the format, and
-the Runtime makes the file from the saved course. It is queued like a video
-export, and kept in the same table.
+the Runtime makes the file from the saved course. For `video` and `video-project`
+it packages the course and media once and dispatches the package to the
+configured render service. Queued snapshots include the number ahead in
+the video queue. Without a service, `subtitles-srt` and `subtitles-vtt` use
+media headers and estimated quiz layout.
 
 - **Which course.** Whoever may read a course may export it, as it is when the
   command is accepted: a later change of the course does not reach the file. The
   projects of a course (PBL) go into a package for its owner only.
-- **Limits** are those of the video exports, counted separately. A course package
+- **Limits** apply across all export formats. A course package
   is as large as one that can be imported, 1 GiB, with files of up to 200 MB; a
   larger course fails with `EXPORT_TOO_LARGE`. A Runtime makes two files at a
   time, and starts one over that was interrupted.
@@ -595,23 +574,29 @@ no `Idempotency-Key`, no `seq` and no notification.
 - **The log** has neither texts nor recordings: a service's error is cut where it
   repeats what it was sent.
 
+### Plans in the contract
+
+The `plans` resource is the sign-in to the account of a plan and what can be
+bought from it (`lib/server/chatgpt-plan/`, `lib/server/plan-accounts/`).
+
+- **Whose plan it is.** The ChatGPT plan is one connection of the installation:
+  every operation on it answers `403 PROVIDER_DISABLED` to anyone but the owner of a
+  personal installation. Any other plan is connected per owner, as a provider in
+  their model settings, where it is also read and disconnected: its connection,
+  models, notice, registration and `disconnect` answer `404` here.
+- **Where the browser returns to** follows from the `origin` in the body. Only an
+  `http` page on this machine (`localhost`, `127.0.0.1`, `[::1]`) is returned to,
+  always at `127.0.0.1` and its port. For any other origin, or none, the user
+  pastes the address (ChatGPT) or enters a code (other plans).
+- **The callback pages** (`/auth/callback`, `/oauth/{plan}/callback`) belong to the
+  web app. They pass the address they were opened with to `complete-sign-in`
+  without `attemptId`: its single-use `state` says whose sign-in it is, not the
+  caller. With `attemptId` the sign-in must also be the caller's.
+- **How a sign-in ends** is an `outcome` in a `200`, also when it did not connect.
+- **None of them is a command.** An answer may hold an address to sign in or to pay
+  at, so nothing of it is recorded, and nothing secret is logged.
+
 ### Generation runs in the contract
-
-The `generations` resource is the existing generation run
-(`lib/server/generation/run/**`, `app/api/generation-runs/**`):
-
-| Existing | Contract |
-| --- | --- |
-| `POST /api/generation-runs` | `POST /v1/generations` (`StartGenerationBody`, same fields and limits) |
-| `POST …/:id/confirm-outline` `{ commandId, outlineRevision, outlines? }` | `POST /v1/generations/{id}/confirm-outline`, `Idempotency-Key: <commandId>`, `{ outlineRevision, outlines? }` |
-| `POST …/:id/hold-outline` `{ commandId }` | `POST /v1/generations/{id}/hold-outline`, `Idempotency-Key` |
-| `POST …/:id/retry` `{ commandId, media? }` | `POST /v1/generations/{id}/retry`, `Idempotency-Key`, `{ media? }` |
-| `DELETE …/:id` (discard) | `POST /v1/generations/{id}/cancel`, `Idempotency-Key` |
-| `GET /api/generation-runs?active=1` | `GET /v1/generations` (`GenerationList`: the same active generations and `limits`) |
-| `GET …/:id` | `GET /v1/generations/{id}/snapshot` (`GenerationSnapshot`, same fields) |
-| `GET …/:id/events?after=N` | `GET /v1/generations/{id}/events?afterSeq=N`; frames keep their names and fields, with `runId` renamed `generationId` |
-| `GET /api/generation-runs/events` (owner run frames) | `GET /v1/notifications` (references and sequence numbers only) |
-| `CommandResult { state, seq, outlineRevision? }` | `CommandReceipt { idempotencyKey, duplicate, resource, seq, state }`; the outline revision is read from the snapshot |
 
 **Media only.** `POST /v1/generations/media` (`StartMediaGenerationBody`:
 `{ courseId, elementIds }`) generates images and videos that an existing course

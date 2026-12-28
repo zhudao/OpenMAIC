@@ -104,7 +104,6 @@ const HOSTILE = {
   authorization: 'Bearer stolen-token',
   'proxy-authorization': 'Basic c3RvbGVu',
   'x-openmaic-principal': forgedPrincipal,
-  'x-openmaic-key-scope': 'resource',
   connection: 'keep-alive, x-hop, cookie',
   'x-hop': 'one connection only',
   'keep-alive': 'timeout=5',
@@ -184,7 +183,6 @@ describe('what a browser can send to the Runtime', () => {
     });
     for (const name of [
       'proxy-authorization',
-      'x-openmaic-key-scope',
       'x-hop',
       'te',
       'trailer',
@@ -376,7 +374,7 @@ describe('what comes back', () => {
     ['a start of media', '/generations/media'],
     ['a confirmation', `/generations/${RUN}/confirm-outline`],
     ['a Retry', `/generations/${RUN}/retry`],
-    ['an export', '/renders'],
+    ['an export', '/courses/course-1/exports'],
   ])('a host’s 401 for %s, with the cookies that renew the sign-in', async (_name, path) => {
     const error = { code: 'SIGN_IN_AGAIN', message: 'Your session ended' };
     respond = (_req, res) =>
@@ -427,6 +425,34 @@ describe('what comes back', () => {
 
     respond = (_req, res) => json(res, 200, { generations: [] });
     expect((await browser('/generations')).status).toBe(200);
+  });
+
+  it('a 401 of the operation itself, such as an account that has to sign in', async () => {
+    const error = {
+      code: 'PROVIDER_ACTION_REQUIRED',
+      message: 'Sign in',
+      reason: 'not-connected',
+      messageKey: 'settings.chatgptPlan.connectInSettings',
+    };
+    respond = (_req, res) => json(res, 401, { error });
+    const response = await browser('/plans/chatgpt-plan/models');
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error });
+  });
+
+  it('nothing about a plan to a page of another site', async () => {
+    for (const site of ['cross-site', 'same-site', 'none']) {
+      const refused = await browser('/providers/mine/shop', {
+        headers: { 'sec-fetch-site': site },
+      });
+      expect(refused.status).toBe(403);
+    }
+    expect(received).toEqual([]);
+    const own = { headers: { 'sec-fetch-site': 'same-origin' } };
+    expect((await browser('/providers/mine/shop', own)).status).toBe(200);
+    // Only plans are asked for with a credential of the owner.
+    const linked = { headers: { 'sec-fetch-site': 'same-site' } };
+    expect((await browser('/generations', linked)).status).toBe(200);
   });
 
   it('nothing from another address the Runtime redirects to', async () => {

@@ -277,6 +277,8 @@ pnpm build && pnpm start
   cp -Recurse ~\.openmaic\local\<id>, data ~\openmaic-backup
   ```
 
+  请把备份放在自己的用户文件夹里。如果恢复后 OpenMAIC 提示其他账户有访问权限，无法启动，请运行提示中的两条 `icacls` 命令。
+
 - **生产环境构建**：依次执行这两条命令：
 
   ```powershell
@@ -461,7 +463,7 @@ slots:
 
 ### 可选：MP4 视频导出（渲染服务）
 
-“导出视频”菜单在浏览器内构建一个自包含的 [Hyperframes](https://www.npmjs.com/package/@hyperframes/producer) 项目。要把它变成 MP4 需要 Chromium + FFmpeg（Node 24），因此运行在独立的 `render-service` 容器中，而不在应用内。
+把课堂导出为 MP4，或导出为可自行渲染的 [Hyperframes](https://www.npmjs.com/package/@hyperframes/producer) 项目，需要 Chromium + FFmpeg（Node 24），因此运行在独立的 `render-service` 容器中，而不在应用内。没有该服务时，导出菜单只提供字幕。
 
 它是可选的，通过 `video-export` compose profile 启动：
 
@@ -469,7 +471,7 @@ slots:
 docker compose --profile video-export up --build
 ```
 
-升级时，请在升级应用的同时或之前升级渲染服务：渲染任务绑定到所有者，新旧版本混用时会拒绝请求。
+升级时，请在升级应用的同时或之前升级渲染服务：渲染服务比应用旧时，菜单不提供视频导出。
 
 ### 可选：MinerU（增强文档解析）
 
@@ -879,7 +881,7 @@ OpenMAIC/
 │   │   ├── chat/               #     多智能体讨论（SSE 流式传输）
 │   │   ├── pbl/                #     项目制学习端点
 │   │   ├── persistence/        #     内嵌持久化服务（Runtime/Document Store HTTP 契约）
-│   │   └── ...                 #     generation-runs, materials, parse-pdf, transcription 等
+│   │   └── ...                 #     v1（Runtime）, materials, parse-pdf, transcription 等
 │   ├── classroom/[id]/         #   课堂回放页面
 │   └── page.tsx                #   首页（生成输入）
 │

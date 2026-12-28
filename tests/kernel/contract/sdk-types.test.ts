@@ -97,6 +97,7 @@ type SdkTypes = {
   PblStudy: Sdk.PblStudy;
   PblStudyFrame: Sdk.PblStudyFrame;
   PblStudyReceipt: Sdk.PblStudyReceipt;
+  ClassroomChatList: Sdk.ClassroomChatList;
   ClassroomChatPosition: Sdk.ClassroomChatPosition;
   ClassroomChatControllerToken: Sdk.ClassroomChatControllerToken;
   ClassroomChatSelection: Sdk.ClassroomChatSelection;
@@ -186,10 +187,6 @@ type SdkTypes = {
   MoveMaterialBody: Sdk.MoveMaterialBody;
   MaterialFolder: Sdk.MaterialFolder;
   MaterialFolderList: Sdk.MaterialFolderList;
-  RenderStatus: Sdk.RenderStatus;
-  RenderSnapshot: Sdk.RenderSnapshot;
-  RenderList: Sdk.RenderList;
-  RegisterRenderBody: Sdk.RegisterRenderBody;
   ImportStatus: Sdk.ImportStatus;
   ImportSnapshot: Sdk.ImportSnapshot;
   ImportList: Sdk.ImportList;
@@ -294,6 +291,10 @@ describe('runtime SDK types', () => {
       }),
     );
     typeOnly(async () => {
+      // @ts-expect-error classroom chat discovery is scoped to one course
+      await client.listClassroomChats({ limit: 1 });
+      const page = await client.listClassroomChats({ courseId: 'course' });
+      expectTypeOf(page).toEqualTypeOf<Sdk.ClassroomChatList>();
       const turn = await client.getClassroomChatSnapshot({ id: 'chat' });
       if (turn.kind === 'discussion') {
         expectTypeOf(turn.discussionActionId).toBeString();

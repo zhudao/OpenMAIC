@@ -14,8 +14,8 @@
  *   to the agent before it is posted, and attach attributes to it.
  * - {@link GenerationRunHooks.authorizeUpload}: admit or refuse a file before
  *   it is uploaded, and attach attributes to it.
- * - {@link GenerationRunHooks.authorizeExport}: admit or refuse a video export
- *   before its archive is uploaded.
+ * - {@link GenerationRunHooks.authorizeExport}: admit or refuse the export of a
+ *   course to a file before it is queued.
  * - {@link GenerationRunHooks.authorizeMaterial}: admit or refuse an uploaded
  *   file, and then the text found in it, before anything uses them.
  * - {@link GenerationRunHooks.wrapExecution}: run every claimed execution inside
@@ -29,7 +29,7 @@
  * `register()` (see `./registry.ts`). With nothing registered, generation
  * behaves exactly as it did before the hooks existed.
  */
-import type { RegisterRenderBody } from '@/runtime/contract/schema/renders';
+import type { StartExportBody } from '@/runtime/contract/schema/exports';
 import type { GenerationRunInput } from '@/lib/server/generation/run/types';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 
@@ -41,11 +41,9 @@ import type { OwnerPrincipal } from '@/lib/server/identity/types';
 export type GenerationRunAttributes = Readonly<Record<string, string>>;
 
 /**
- * The route a run was started from. The Runtime's `POST /v1/generations` starts
- * the same run as `POST /api/generation-runs` and is reported as that one, and
- * so is its `POST /v1/generations/media`.
+ * The Runtime starts all runs, including headless and media-only generations.
  */
-export type GenerationStartOrigin = 'generation-runs' | 'generate-classroom';
+export type GenerationStartOrigin = 'generation-runs';
 
 /** What {@link GenerationRunHooks.authorizeStart} is given. */
 export interface GenerationStartContext {
@@ -145,8 +143,10 @@ export interface SessionTurnContext {
 export interface ExportContext {
   readonly principal: OwnerPrincipal;
   /** The id the export will have if it is registered. */
-  readonly renderId: string;
-  readonly options: Readonly<RegisterRenderBody>;
+  readonly exportId: string;
+  readonly courseId: string;
+  /** What was asked for: the `format`, and the choices it has. */
+  readonly options: Readonly<StartExportBody>;
   /** The request headers as for authorizeStart through the Runtime. */
   readonly headers: Headers;
 }
@@ -357,10 +357,10 @@ export interface GenerationRunHooks {
   readonly name: string;
   /**
    * May this start create a run? Called for a start on
-   * `POST /api/generation-runs`, `POST /api/generate-classroom` and the
+   * `POST /v1/generations`, `POST /api/generate-classroom` and the
    * media-only `POST /v1/generations/media` (when it creates a run), after
    * every built-in check (the body, the required models, the materials and
-   * agents, the owner's run limits).
+   * agents).
    *
    * It is asked before the transaction that creates the run, so it may use the
    * network or the host's own database, and the start can still be refused
@@ -370,8 +370,8 @@ export interface GenerationRunHooks {
    * was accepted does not ask.
    *
    * A refusal answers the request with the refusal's status, code and message.
-   * A throw, a malformed answer or none within 5 seconds is a `500`. In either
-   * case no run is created.
+   * A throw, a malformed answer or none within 5 seconds is a
+   * `500 START_CHECK_FAILED`. In either case no run is created.
    */
   readonly authorizeStart?: (context: GenerationStartContext) => Promise<GenerationStartDecision>;
   /**
@@ -404,7 +404,10 @@ export interface GenerationRunHooks {
    */
   readonly authorizeUpload?: (context: UploadContext) => Promise<SessionTurnDecision>;
 
-  /** Before a video export is registered, outside the transaction that takes its slot. */
+  /**
+   * Before a course is exported to a file, in every format (`options.format`),
+   * outside the transaction that takes its slot.
+   */
   readonly authorizeExport?: (context: ExportContext) => Promise<ExportDecision>;
   /**
    * May this file be used? Asked in the background about every upload: first

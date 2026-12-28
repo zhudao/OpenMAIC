@@ -14,6 +14,8 @@ Serverless hosts such as Vercel are not supported from 1.2.0: a function that en
 
 Instances sharing a database must run compatible code versions. Some features migrate their tables on first use, so an old instance can become incompatible after passing its startup check when a newer instance upgrades the database.
 
+For a rolling upgrade, first confirm from the release notes or your own tests that the older code can read and write the upgraded schema. Set `OPENMAIC_SCHEMA_AHEAD=stage-meta:3,pbl-v3:14` on the running release, replacing the examples with the highest compatible version of each affected store. Restart every web server and Runtime with the setting before starting the new release. Remove it after the upgrade. Unlisted stores still refuse newer versions. This setting cannot downgrade the database.
+
 Every Node.js server also monitors schema compatibility every 30 seconds, independently of `OPENMAIC_AGENT_RUNTIME_ENABLED`, so generation and persistence-only deployments retire too. Temporary monitor failures retry on the next poll; monitoring stops before persistence closes. The Agent worker additionally checks schema compatibility before its first claim, then reuses a successful check for 30 seconds. Once that window expires, the next scan must pass a fresh check before claiming more work; temporary check failures retry on the next scan without claiming. A schema refusal during execution retires the instance immediately. An incompatible instance stops taking work and attempts to park and release existing claims before exiting. Retirement has a 30-second total deadline, including worker drain and pool shutdown; if cleanup remains blocked, it logs the timeout and exits non-zero. Unfinished leases then follow the existing stale-lease recovery rules. A compatible instance can resume the original input. This bounded detection window does not make an old release compatible with a newer schema.
 
 When first deploying this protection, drain and stop old instances that do not contain it before starting a release that may migrate the database. Later releases must also avoid leaving incompatible versions on the same database. Check schema support before rolling back an image; never delete migration records, lower their version numbers or alter checksums to bypass a refusal.
@@ -100,7 +102,7 @@ Plain HTTP on any address other than `localhost` (a LAN IP, a Tailscale IP or Ma
 
 **`OPENMAIC_SECRET_KEY`** encrypts the provider keys saved in the model settings. Without it, each instance creates its own secret in `data/instance-secret.key`, so instances sharing a database cannot read each other's saved keys. Keep it with the database backups; see [Secrets and OPENMAIC_SECRET_KEY](./configuration.mdx#secrets-and-openmaic_secret_key).
 
-**Several instances** that share a database also need one shared, persistent data directory (`data/` in the working directory, `/app/data` in the image; for example the same volume or network file system on every instance). Course documents and generated course media live in PostgreSQL (or S3 with `ASSET_S3_BUCKET`), but each process keeps these files in its data directory: uploaded material files and their extraction results, the narration and material media of courses the agent edits (`data/classrooms`, or `OPENMAIC_CLASSROOMS_DIR`), usage records (`data/usage`) and the generated instance secret. A generation run that another instance takes over reads its uploaded materials from there.
+**Several instances** that share a database also need one shared, persistent data directory (`data/` in the working directory, `/app/data` in the image; for example the same volume or network file system on every instance). Course documents live in PostgreSQL. The asset pool stores generated media, including agent narration and material copies, in PostgreSQL or S3 (`ASSET_S3_BUCKET`). The data directory still holds conversation files, older uploads and their extraction results, usage records (`data/usage`) and the generated instance secret. Keep `data/classrooms` (or `OPENMAIC_CLASSROOMS_DIR`) for legacy imports and courses that still reference `/api/classroom-media/`.
 
 ## Database connections
 
@@ -159,7 +161,7 @@ With Docker Compose, put `OPENMAIC_RUNTIME_URL=http://runtime:4000` and the key 
 - While the Runtime is away, starting and following courses answers `503 RUNTIME_UNAVAILABLE`; the rest of the app keeps working. Open pages go on by themselves when it is back, without a restart of the web server.
 - Hosts that register hooks [register them in both processes](./hosting.mdx#registering-hooks-in-both-processes).
 
-`/api/v1/*` and `/api/generation-runs/*` on the web server forward to the Runtime. A reverse proxy in front of the web server must not buffer their event streams (`text/event-stream`), as before.
+`/api/v1/*` and `/api/generate-classroom` on the web server forward to the Runtime. A reverse proxy in front of the web server must not buffer the event streams under `/api/v1/*` (`text/event-stream`), as before.
 
 ## Server-side persistence (PostgreSQL)
 
@@ -204,7 +206,7 @@ Serverless deployment is supported up to OpenMAIC 1.1.x, and the [repository REA
 
 ## Optional: MP4 video export
 
-The “Export video” feature first generates a self-contained Hyperframes project in the browser, then sends it to a separate `render-service` that uses Chromium and FFmpeg to render an MP4. The service is optional and does not affect normal classroom generation.
+Videos are made by a separate `render-service`, which uses Chromium and FFmpeg to export a classroom as an MP4 or as a Hyperframes project to render yourself. The service is optional and does not affect normal classroom generation.
 
 Enable the `video-export` profile:
 
@@ -212,7 +214,19 @@ Enable the `video-export` profile:
 docker compose --profile video-export up --build
 ```
 
-Compose connects OpenMAIC to the rendering service through `RENDER_SERVICE_URL`. If the profile is disabled or the rendering service is unavailable, export falls back to downloading the project ZIP for rendering with the local CLI. The rendering service uses an isolated network and requires the `NET_ADMIN` capability at startup. See [`render-service/README.md`](https://github.com/THU-MAIC/OpenMAIC/blob/main/render-service/README.md) for more limitations and standalone deployment instructions. When upgrading, upgrade the render-service together with the app or before it.
+Compose connects OpenMAIC to the rendering service through `RENDER_SERVICE_URL`. If the profile is disabled or the rendering service is unavailable, the export menu offers no video, only the subtitles. The rendering service uses an isolated network and requires the `NET_ADMIN` capability at startup. See [`render-service/README.md`](https://github.com/THU-MAIC/OpenMAIC/blob/main/render-service/README.md) for more limitations and standalone deployment instructions. When upgrading, upgrade the render-service together with the app or before it.
+
+### Multiple render replicas
+
+For two render processes, add `RENDER_SERVICE_PODS_URL=http://render-service:9000` to `.env.local` and run:
+
+```bash
+docker compose --profile video-export up --build --scale render-service=2
+```
+
+Compose DNS lists the container addresses. On Kubernetes, use the URL of a headless Service for `RENDER_SERVICE_PODS_URL`. Keep `RENDER_SERVICE_URL` for the export capability check and previews. Every Runtime must be able to reach each replica directly. Without the additional setting, run one render process because each process keeps its own job state and files.
+
+The queue waits when all replicas are busy or DNS returns no addresses. See [Multiple render replicas](https://github.com/THU-MAIC/OpenMAIC/blob/main/render-service/README.md#multiple-render-replicas) for admission limits and restart behavior.
 
 ## Environment variables
 

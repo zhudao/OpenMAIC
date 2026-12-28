@@ -71,15 +71,6 @@ import { pblWorkspaceHandlers } from '@/runtime/handlers/pbl-workspace';
 import { streamNotifications } from '@/runtime/handlers/notifications';
 import { profileHandlers } from '@/runtime/handlers/profile';
 import {
-  cancelRender,
-  completeRender,
-  getRenderContent,
-  getRenderSnapshot,
-  listRenders,
-  putRenderPart,
-  registerRender,
-} from '@/runtime/handlers/renders';
-import {
   cancelExport,
   getExportContent,
   getExportSnapshot,
@@ -94,6 +85,21 @@ import {
   putImportPart,
   registerImport,
 } from '@/runtime/handlers/imports';
+import {
+  acknowledgePlanNotice,
+  cancelPlanOrder,
+  cancelPlanSignIn,
+  checkPlanOrder,
+  checkPlanSignIn,
+  completePlanSignIn,
+  disconnectPlan,
+  forgetPlanRegistration,
+  getPlanConnection,
+  getPlanShop,
+  listPlanModels,
+  orderFromPlan,
+  startPlanSignIn,
+} from '@/runtime/handlers/plans';
 import {
   answerSessionQuestion,
   cancelSession,
@@ -236,13 +242,6 @@ const handlers: HandlerTable = {
   createMaterialFolder,
   renameMaterialFolder,
   deleteMaterialFolder,
-  listRenders,
-  registerRender,
-  putRenderPart,
-  completeRender,
-  cancelRender,
-  getRenderSnapshot,
-  getRenderContent,
   listImports,
   registerImport,
   putImportPart,
@@ -278,6 +277,19 @@ const handlers: HandlerTable = {
   listVoices,
   registerVoice,
   deleteVoice,
+  getPlanConnection,
+  listPlanModels,
+  startPlanSignIn,
+  checkPlanSignIn,
+  cancelPlanSignIn,
+  completePlanSignIn,
+  acknowledgePlanNotice,
+  forgetPlanRegistration,
+  disconnectPlan,
+  getPlanShop,
+  orderFromPlan,
+  checkPlanOrder,
+  cancelPlanOrder,
 };
 
 /**

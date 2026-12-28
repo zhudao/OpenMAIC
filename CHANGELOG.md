@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Video exports can now run on multiple render replicas. Set `RENDER_SERVICE_PODS_URL` alongside `RENDER_SERVICE_URL` to [route each export to one replica](render-service/README.md#multiple-render-replicas).
 - Token Plan: Olive can be connected by signing in to your account, without an API key, and then serves chat, images, video, speech, transcription, document parsing, web search and page reading from the credits of your subscription. Settings → Token Plan shows the credits left for the week and the extra ones, and says when the connection has expired. Disconnecting revokes it.
 - Token Plan: an Olive subscription and extra credits can be bought in Settings → Token Plan by scanning a WeChat Pay or Alipay code with a phone. What is on sale, the prices and the agreements come from Olive, which also takes the payment. OpenMAIC stores no orders.
 - A source checkout no longer needs a database set up first. On macOS, Linux (glibc) and Windows (x64), `pnpm install` brings PostgreSQL 16, and `pnpm dev`, `pnpm start` and `openmaic serve` use it when `DATABASE_URL` is not set. The start prints where the data is; the README explains how to back it up and how to use a database of your own. With a `DATABASE_URL`, and in the Docker image, nothing changes. Alpine Linux and Windows on ARM still need a `DATABASE_URL` or Docker.
@@ -52,13 +53,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Bug Fixes
 
+- Workbench chat no longer shows an accepted message again as a failed send when the connection drops.
+- SVG images linked to another slide or a web page now display correctly in PowerPoint exports, including those in resource packs.
+- Workbench and project chats now show the full reply after a comparison such as `f<u<2f`, both while the reply streams and after it finishes.
 - Courses keep their narration and classroom voices after a change of speech provider when the new provider offers the same voice IDs. If several providers offer a match, the active one takes priority without reordering the list. Unmatched classroom roles keep their usual voice selection by gender and position.
 - Command line: `generate`, `sessions new` and `sessions send` with several `--file` options register all files before sending the content of any. When the server refuses one, none of them stays in the library.
 - Workbench: importing a PowerPoint now keeps its formulas. A formula of its own became an empty picture, and one within a line of text became plain characters.
 - Classroom ZIP: a course with a media file between 32 and 50 MB, which a PowerPoint import can bring in, can be imported again from its exported ZIP. A larger file is still refused, and the message now says that a media file is too large instead of calling the ZIP invalid. A proxy in front of the server has to let requests of 51 MB through.
 - Runtime: a long conversation in Chinese, or any text outside ASCII, loads to its end again. On Node.js 24.22 and later 24.x, and on 26.9 to 26.13, its event stream could stop part of the way, on any operating system and in the Docker images. The workbench then went on showing the conversation as in progress, and its course could not be edited. The progress of a generation and the notifications use the same stream and are fixed as well.
+- Videos requested in chat now resume after a server restart using the original provider task, so the finished video can still appear on the slide.
 - Materials: uploading several copies of the same file at once no longer fails now and then with an internal error. `@openmaic/storage` 0.40.1 takes its locks in one order when an entry is released and another is stored in the same transaction, and reports a lock conflict in the asset registry as `StorageLockUnavailableError`, so the server answers `503` and the upload is tried again.
 - PowerPoint import: text with a gradient fill is no longer invisible. It is imported in one solid color, the average of its gradient. A course imported before needs to be imported again.
+- Shutdown now waits for host writes queued while background workers stop before closing the database pool.
 - Token Plan: TokenDance now creates images with `seedream-5.0-flash` by default, and `seedream-5.0-pro` can be chosen instead. The earlier default, `seedream-5.0-lite`, is not served by TokenDance, so images failed. If you connected TokenDance before, choose `seedream-5.0-flash` or `seedream-5.0-pro` as the image model in the settings once: the saved choice is not changed. A configuration file that names only `tokendance` for images needs no change.
 - Workbench: the agent no longer searches again and again when the search provider limits the rate, a conversation is named also by models that think before they answer, and "Fix with AI" repairs the listed issues instead of looking for others.
 

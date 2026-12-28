@@ -14,7 +14,7 @@ import {
   type OperationId,
   type OperationInfo,
 } from '@/runtime/contract/generated/sdk';
-import { KEY_SCOPE_HEADER, SERVICE_KEY_ENV } from '@/runtime/server/service-key';
+import { SERVICE_KEY_ENV } from '@/runtime/server/service-key';
 import { getGenerationRunHooks } from '@/lib/server/generation-run-hooks/registry';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 import { createLogger } from '@/lib/logger';
@@ -63,7 +63,6 @@ const NOT_FROM_THE_CALLER = new Set([
   'authorization',
   'proxy-authorization',
   PRINCIPAL_HEADER,
-  KEY_SCOPE_HEADER,
   // About the browser's own request to this server.
   'accept-encoding',
   'content-encoding',
@@ -129,7 +128,7 @@ const TOLD_TO_THE_HOST: ReadonlySet<OperationId> = new Set<OperationId>([
 function hookHeaders({ operationId, caller }: RuntimeCall): Headers {
   if (!caller) return new Headers();
   if (ADMITTED_WITH_COOKIES.has(operationId)) return callerHeaders(caller);
-  if (operationId === 'registerRender' && getGenerationRunHooks().authorizeExport) {
+  if (operationId === 'startExport' && getGenerationRunHooks().authorizeExport) {
     return callerHeaders(caller);
   }
   if (!TOLD_TO_THE_HOST.has(operationId)) return new Headers();

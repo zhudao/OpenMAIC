@@ -28,6 +28,9 @@ import { startOwnerMaterialExtractions } from '@/lib/persistence/owner-materials
 import { hashRequest } from '@/lib/persistence/runtime-commands';
 import { withSchemaBootstrapLock } from '@/lib/persistence/schema-bootstrap-lock';
 import { getServerPersistenceProvider } from '@/lib/persistence/server-provider';
+import { MEDIA_TOOL_ERROR_REASONS } from '@/lib/server/agent-runtime/media-tool-result';
+import { HOST_AGENT_LIFECYCLE } from '@/lib/agent-runtime/lifecycle';
+import { agentSessionStoreIn } from '@/lib/server/agent-runtime/store';
 import { notifyDurableAgentEvent } from '@/lib/server/agent-runtime/event-notify-bus';
 import { reportGenerationRunEvent } from '@/lib/server/generation-run-hooks/runtime';
 import type { GenerationRunAttributes } from '@/lib/server/generation-run-hooks/types';
@@ -128,7 +131,7 @@ export interface StoredRun extends GenerationRunSnapshot {
   narrationUnvoiced: number;
   /** Set once the run is compacted: what its media checkpoints counted. */
   mediaSummary: RunMediaSummary | null;
-  /** A paused or completed run still has media to generate (see the schema). */
+  /** Media left to generate, including a chat video on an ended run. */
   mediaPending: boolean;
   leaseWorkerId: string | null;
   leaseHeartbeatAt: number | null;
@@ -409,8 +412,13 @@ async function insertEvents(
     );
     return Number(current.rows[0]?.seq ?? 0);
   }
-  const allocated = await tx.query<{ seq: string | number }>(
-    'UPDATE generation_runs SET seq = seq + $2 WHERE id = $1 RETURNING seq',
+  const allocated = await tx.query<{
+    seq: string | number;
+    stage_id: string;
+    session_id: string | null;
+  }>(
+    `UPDATE generation_runs SET seq = seq + $2 WHERE id = $1
+       RETURNING seq, stage_id, CASE WHEN state = 'ended' THEN input->'chatVideo'->>'sessionId' END AS session_id`,
     [runId, events.length],
   );
   const last = Number(allocated.rows[0]!.seq);
@@ -422,6 +430,30 @@ async function insertEvents(
        VALUES ($1, $2, $3, $4, $5::jsonb)`,
       [runId, first + index, ts, event.type, encodeJson(event.data, 'generation run event')],
     );
+    // The terminal media event, its session frame and the final page write
+    // commit together under the same run lease.
+    const video = allocated.rows[0]!;
+    const { type, data } = event;
+    if (
+      video.session_id &&
+      type === 'media' &&
+      (data.status === 'done' || data.status === 'failed' || data.status === 'disabled')
+    ) {
+      await agentSessionStoreIn(tx).appendControlEvent(video.session_id, {
+        ts,
+        type: HOST_AGENT_LIFECYCLE.mediaReady,
+        data: {
+          ref: runId,
+          stageId: video.stage_id,
+          ...(data.status === 'done'
+            ? { status: 'done', src: data.assetId }
+            : {
+                status: 'failed',
+                errorCode: data.errorCode ?? MEDIA_TOOL_ERROR_REASONS.generationFailed,
+              }),
+        },
+      });
+    }
   }
   await notifyDurableAgentEvent(tx, { kind: 'generation-run', runId });
   return last;
@@ -444,7 +476,7 @@ async function lockLeased(tx: Queryable, lease: RunLease): Promise<RunRow> {
  * Whether the run has media to generate: an item queued (a Retry, or one not
  * reached yet), one a worker was generating, or a video task waiting. Bytes
  * stored for a scene that does not exist yet are no work: they wait for that
- * scene's commit. In a completed run (`stateExpr`, the state the run is left
+ * scene's commit. In a completed course or a chat video (`stateExpr`, the state the run is left
  * in) stored bytes are work: no scene is coming, and a placement that failed
  * is tried again by the next claim.
  */
@@ -452,7 +484,7 @@ const MEDIA_WORK_EXISTS = (runParam: string, stateExpr: string) =>
   `EXISTS (SELECT 1 FROM generation_run_steps s
             WHERE s.run_id = ${runParam} AND s.step_id LIKE '${MEDIA_STEP_PREFIX}%'
               AND (s.output->>'status' IN ('queued', 'generating', 'submitted')
-                   OR (s.output->>'status' = 'stored' AND ${stateExpr} = 'completed')))`;
+                   OR (s.output->>'status' = 'stored' AND ${stateExpr} IN ('completed','ended'))))`;
 
 /**
  * Whether the run has media still to generate before it may complete (see
@@ -510,7 +542,11 @@ async function applyPatch(
     // Whoever gives the run up says whether media is left for a claim to do.
     // The state the run is left in: the patch's, else the row's own.
     const leftIn = patch.state !== undefined ? `$${stateParam}::text` : 'state';
-    sets.push(`media_pending = ${MEDIA_WORK_EXISTS('$1', leftIn)}`);
+    // Explicitly ending a run (course deletion) also abandons any pending
+    // media. A chat video normally releases its lease without a state change.
+    sets.push(
+      `media_pending = ${patch.state === 'ended' ? 'false' : MEDIA_WORK_EXISTS('$1', leftIn)}`,
+    );
   }
   if (resetTakeovers) sets.push('takeovers = 0');
   const updated = await tx.query<RunRow>(
@@ -624,23 +660,13 @@ export interface StartResult {
 }
 
 /**
- * Create a run in `preparing`, refused with {@link ActiveRunLimitError` when
- * the owner already has the limit's worth of active runs. Decided under a
- * per-owner transaction lock, so two starts at the limit cannot both land.
- */
-export async function createGenerationRun(
-  ownerId: string,
-  input: GenerationRunInput,
-  options: CreateRunOptions,
-): Promise<StoredRun> {
-  return (await createRun(ownerId, input, options)).run!;
-}
-
-/**
- * {@link createGenerationRun}, once per `commandId`: the key is recorded in
+ * Create a run in `preparing`, once per `commandId`: the key is recorded in
  * the transaction that creates the run, and looked up under the owner's lock
  * before the limits, so a repeat answers the first start whatever they would
- * say now, and two starts at once create one run.
+ * say now, and two starts at once create one run. Refused with
+ * {@link ActiveRunLimitError} when the owner already has the limit's worth of
+ * active runs, decided under that lock, so two starts at the limit cannot both
+ * land.
  */
 export async function createGenerationRunOnce(
   ownerId: string,
@@ -648,7 +674,28 @@ export async function createGenerationRunOnce(
   commandId: string,
   options: CreateRunOptions,
 ): Promise<StartResult> {
-  return (await createRun(ownerId, input, options, commandId)).started;
+  const { withTransaction } = await provider();
+  const created = await withTransaction(
+    async (tx): Promise<{ started: StartResult; run?: StoredRun }> => {
+      await lockOwnerRunsIn(tx, ownerId);
+      const started = await startedByKeyIn(tx, ownerId, input, commandId);
+      if (started) return { started };
+      const run = await insertRunIn(tx, ownerId, input, options, {
+        state: 'preparing',
+        events: [{ type: 'state', data: { state: 'preparing', step: null } }],
+      });
+      return {
+        run,
+        started: await recordStartIn(tx, input, commandId, {
+          runId: run.id,
+          state: run.state,
+          seq: run.seq,
+        }),
+      };
+    },
+  );
+  if (created.run) reportStartedRun(created.run);
+  return created.started;
 }
 
 /** The run `commandId` already started for this owner, or null for a new key. */
@@ -693,7 +740,7 @@ export async function recordStartIn(
 
 /** How a run begins: an ordinary one in `preparing`, a media-only one with its course. */
 export interface RunBeginning {
-  state: 'preparing' | 'completed';
+  state: 'preparing' | 'completed' | 'ended';
   stageId?: string;
   outline?: GenerationRunOutline;
   /** The media to generate, by element id. */
@@ -713,8 +760,10 @@ export async function insertRunIn(
   options: CreateRunOptions,
   beginning: RunBeginning,
 ): Promise<StoredRun> {
-  const owner = await enforceActiveRunLimitIn(tx, ownerId, options.maxActiveRunsPerOwner);
-  await refuseOverWaitingLimitIn(tx, owner, options.maxWaitingRunsPerOwner);
+  if (!input.chatVideo) {
+    const owner = await enforceActiveRunLimitIn(tx, ownerId, options.maxActiveRunsPerOwner);
+    await refuseOverWaitingLimitIn(tx, owner, options.maxWaitingRunsPerOwner);
+  }
   const { id, attributes } = options;
   const { state, stageId, outline, media, events } = beginning;
   await tx.query(
@@ -756,38 +805,6 @@ export function reportStartedRun(run: StoredRun): void {
     },
     () => currentOwnerOf(run.ownerId),
   );
-}
-
-async function createRun(
-  ownerId: string,
-  input: GenerationRunInput,
-  options: CreateRunOptions,
-  commandId?: string,
-): Promise<{ started: StartResult; run?: StoredRun }> {
-  const { withTransaction } = await provider();
-  const created = await withTransaction(
-    async (tx): Promise<{ started: StartResult; run?: StoredRun }> => {
-      if (commandId !== undefined) {
-        await lockOwnerRunsIn(tx, ownerId);
-        const started = await startedByKeyIn(tx, ownerId, input, commandId);
-        if (started) return { started };
-      }
-      const run = await insertRunIn(tx, ownerId, input, options, {
-        state: 'preparing',
-        events: [{ type: 'state', data: { state: 'preparing', step: null } }],
-      });
-      const started = { runId: run.id, state: run.state, seq: run.seq };
-      return {
-        run,
-        started:
-          commandId === undefined
-            ? { ...started, duplicate: false }
-            : await recordStartIn(tx, input, commandId, started),
-      };
-    },
-  );
-  if (created.run) reportStartedRun(created.run);
-  return created;
 }
 
 /**
@@ -868,7 +885,7 @@ export async function readGenerationRunWithMedia(
 }
 
 /**
- * The last commit of a paused or completed run's media-only execution: its
+ * The last commit of a media-only execution: its
  * checkpoints, and the lease given up, unless a command made the run
  * executable meanwhile (a step Retry), in which case the holder keeps the
  * lease and goes on with the run. Answers the run as committed.
@@ -954,7 +971,7 @@ export async function listGenerationRunsUpdatedSince(
   const { pool } = await provider();
   const result = await pool.query<RunRow>(
     `SELECT ${RUN_COLUMNS} FROM generation_runs
-      WHERE ${OWNED_BY('$1')} AND updated_at > $2
+      WHERE ${OWNED_BY('$1')} AND updated_at > $2 AND NOT starts_with(id, 'gen_vid_')
       ORDER BY updated_at, id`,
     [ownerId, since],
   );
@@ -998,17 +1015,20 @@ export interface ClaimedRun {
 export interface ClaimOptions {
   leaseTtlMs: number;
   maxTakeovers: number;
+  /** Scan the conversation videos instead of the course slots. */
+  chatVideo?: boolean;
   /** Claim this run only. */
   runId?: string;
 }
 
 /**
  * Claim the oldest executable run nobody holds (a fresh one, one a command
- * released, or one whose worker's lease went stale), or a paused or completed
- * one with media left to generate. Each claim bumps the lease generation,
+ * released, or one whose worker's lease went stale), or one with pending media.
+ * Chat videos use the ended state and have their own execution slots.
+ * Each claim bumps the lease generation,
  * which fences every write of the previous holder. A run whose step was
  * orphaned more than `maxTakeovers` times in a row is paused there instead of
- * being claimed again (a paused or completed run's media fails instead).
+ * being claimed again (a media-only execution fails its media instead).
  */
 export async function claimNextGenerationRun(
   workerId: string,
@@ -1016,8 +1036,12 @@ export async function claimNextGenerationRun(
 ): Promise<ClaimedRun | null> {
   const { pool, withTransaction } = await provider();
   const staleBefore = Date.now() - options.leaseTtlMs;
-  const executable = [...EXECUTABLE_RUN_STATES];
-  const claimable = `(state = ANY($1::text[]) OR (media_pending AND state IN ('paused', 'completed')))
+  const chatVideo = options.chatVideo ?? options.runId?.startsWith('gen_vid_');
+  const executable = chatVideo ? ['ended'] : [...EXECUTABLE_RUN_STATES];
+  const eligible = chatVideo
+    ? "(state = ANY($1::text[]) AND media_pending AND input ? 'chatVideo')"
+    : "(state = ANY($1::text[]) OR (media_pending AND state IN ('paused', 'completed')))";
+  const claimable = `${eligible}
     AND (lease_worker_id IS NULL OR lease_heartbeat_at IS NULL OR lease_heartbeat_at < $2)`;
   const targeted = options.runId ? ' AND id = $3' : '';
   const params: unknown[] = [executable, staleBefore, ...(options.runId ? [options.runId] : [])];
@@ -1038,16 +1062,16 @@ export async function claimNextGenerationRun(
       const previous = locked.rows[0];
       if (!previous) return null;
       const takeover = previous.lease_worker_id !== null;
-      const mediaOnly = previous.state === 'paused' || previous.state === 'completed';
+      const mediaOnly =
+        previous.state === 'paused' || previous.state === 'completed' || previous.state === 'ended';
       if (takeover && previous.takeovers >= options.maxTakeovers && mediaOnly) {
-        // Its media work keeps killing workers: that media fails (with a
-        // Retry), and the run stays as it was.
+        // Fail the remaining media without changing the run's state.
         await failMediaWorkIn(
           tx,
           previous.id,
           'The media generation was interrupted too many times',
           {
-            includeStored: previous.state === 'completed',
+            includeStored: previous.state !== 'paused',
           },
         );
         await applyPatch(tx, previous.id, { releaseLease: true }, { resetTakeovers: true });
@@ -1188,29 +1212,29 @@ export async function releaseGenerationRunLease(
 /**
  * Refuse the execution a worker claimed (the host's `wrapExecution` did not
  * run it), giving the run up: an executable run pauses at its step with
- * `failure`, so the owner's Retry resumes it; a paused or completed run
- * claimed for its media fails that media, with a Retry, and stays as it was.
+ * `failure`, so the owner's Retry resumes it. A media-only execution fails
+ * its remaining media and leaves the run's state unchanged.
  * Answers how the run was left, or `interrupted` when the lease was already
  * lost.
  */
 export async function refuseGenerationRunExecution(
   lease: RunLease,
   failure: { message: string; errorCode: string; statusCode?: number },
-): Promise<'paused' | 'completed' | 'interrupted'> {
+): Promise<'paused' | 'completed' | 'ended' | 'interrupted'> {
   const { withTransaction } = await provider();
   let report: { run: StoredRun; events: NewGenerationRunEvent[] } | undefined;
-  let outcome: 'paused' | 'completed';
+  let outcome: 'paused' | 'completed' | 'ended';
   try {
     outcome = await withTransaction(async (tx) => {
       const locked = await lockLeased(tx, lease);
       if (!(EXECUTABLE_RUN_STATES as readonly string[]).includes(locked.state)) {
         await failMediaWorkIn(tx, locked.id, failure.message, {
-          includeStored: locked.state === 'completed',
+          includeStored: locked.state !== 'paused',
           errorCode: failure.errorCode,
         });
         await applyPatch(tx, locked.id, { releaseLease: true }, { resetTakeovers: true });
         await notifyOwner(tx, locked.owner_id);
-        return locked.state === 'completed' ? 'completed' : 'paused';
+        return locked.state === 'ended' || locked.state === 'completed' ? locked.state : 'paused';
       }
       const error: GenerationRunFailure = {
         step: locked.step,
@@ -1426,7 +1450,7 @@ export async function readMediaCheckpointsIn(
 /**
  * End every unfinished run of a course, on the transaction that deletes it
  * (`deleteDocument` of the owner-bound document store), whatever state the
- * run is in, and a completed one that still has media to generate. A worker
+ * run is in, and every run with pending media, including chat videos. A worker
  * executing one loses its lease with it. A no-op on a
  * database whose run tables do not exist yet.
  */
@@ -1441,7 +1465,7 @@ export async function endGenerationRunsOfDeletedCourseIn(
   const runs = await tx.query<{ id: string; owner_id: string }>(
     `SELECT id, owner_id FROM generation_runs
       WHERE stage_id = $1
-        AND (state NOT IN ('completed', 'ended') OR (state = 'completed' AND media_pending))
+        AND (state NOT IN ('completed', 'ended') OR media_pending)
       ORDER BY id FOR UPDATE`,
     [stageId],
   );
@@ -1550,24 +1574,19 @@ export async function keepGenerationRunAssetsAlive(ttlMs: number): Promise<numbe
   );
 }
 
-export interface CommandResult {
+interface StoredCommandResult {
   state: GenerationRunState;
   seq: number;
   outlineRevision?: number;
-  /** Set for an owner-wide key: whether the command had already been accepted. */
-  duplicate?: boolean;
 }
 
-/** A command's key, and how it is compared. */
-export interface CommandKey {
+export interface CommandResult extends StoredCommandResult {
+  duplicate: boolean;
+}
+
+/** A key names one command across all runs of its owner. */
+interface CommandKey {
   commandId: string;
-  /**
-   * The key names one command among all of the owner's: used for another run,
-   * another command or another content it is refused (`command-reused`), and
-   * the result says whether it repeats. Without it (the web routes), a key is
-   * compared within its run, by command type only.
-   */
-  ownerWide?: boolean;
 }
 
 /** How a command that puts a run back to work is let through. */
@@ -1602,7 +1621,12 @@ const requestHashOf = (type: RunCommandType, content: unknown): string =>
 async function recordCommandIn(
   tx: Queryable,
   runId: string,
-  command: { commandId: string; type: RunCommandType; requestHash: string; result: CommandResult },
+  command: {
+    commandId: string;
+    type: RunCommandType;
+    requestHash: string;
+    result: StoredCommandResult;
+  },
 ): Promise<void> {
   await tx.query(
     `INSERT INTO generation_run_commands (run_id, command_id, type, result, request_hash)
@@ -1627,12 +1651,12 @@ async function findOwnerCommandIn(
   db: Queryable,
   ownerId: string,
   command: { commandId: string; type: RunCommandType; requestHash: string; runId?: string },
-): Promise<{ runId: string; result: CommandResult } | null> {
+): Promise<{ runId: string; result: StoredCommandResult } | null> {
   const recorded = await db.query<{
     run_id: string;
     type: RunCommandType;
     request_hash: string | null;
-    result: CommandResult;
+    result: StoredCommandResult;
   }>(
     `SELECT c.run_id, c.type, c.request_hash, c.result
        FROM generation_run_commands c JOIN generation_runs r ON r.id = c.run_id
@@ -1679,17 +1703,17 @@ async function runCommand(
   ownerId: string,
   key: CommandKey,
   { type, content }: { type: RunCommandType; content: unknown },
-  apply: (tx: Queryable, run: RunRow, refusal: unknown) => Promise<CommandResult>,
+  apply: (tx: Queryable, run: RunRow, refusal: unknown) => Promise<StoredCommandResult>,
   /** Runs first in the transaction, before the run row is locked. */
   before?: (tx: Queryable) => Promise<void>,
   { attributes, dryRun }: Pick<AdmittedCommandOptions, 'attributes' | 'dryRun'> = {},
 ): Promise<CommandResult | null> {
   const { withTransaction } = await provider();
-  const { commandId, ownerWide = false } = key;
+  const { commandId } = key;
   const requestHash = requestHashOf(type, content);
   return withTransaction(async (tx) => {
     // Two commands on different runs may carry the same key.
-    if (ownerWide) await lockOwnerRunsIn(tx, ownerId);
+    await lockOwnerRunsIn(tx, ownerId);
     // A lock taken here comes before the run row's, as in a start.
     let refusal: unknown;
     if (before) {
@@ -1702,36 +1726,14 @@ async function runCommand(
     }
     const run = await lockOwnedRunIn(tx, runId, ownerId);
     if (!run) return null;
-    if (ownerWide) {
-      const previous = await findOwnerCommandIn(tx, ownerId, {
-        commandId,
-        type,
-        requestHash,
-        runId,
-      });
-      if (previous) return { ...previous.result, duplicate: true };
-    } else {
-      const seen = await tx.query<{ type: string; result: CommandResult }>(
-        'SELECT type, result FROM generation_run_commands WHERE run_id = $1 AND command_id = $2',
-        [runId, commandId],
-      );
-      const previous = seen.rows[0];
-      if (previous) {
-        if (previous.type !== type) {
-          throw new RunCommandConflictError(
-            'command-reused',
-            `The command id was already used for a ${previous.type} command`,
-          );
-        }
-        return previous.result;
-      }
-    }
+    const previous = await findOwnerCommandIn(tx, ownerId, { commandId, type, requestHash, runId });
+    if (previous) return { ...previous.result, duplicate: true };
     const result = await apply(tx, run, refusal);
     if (dryRun) throw new CommandWouldApply(storedRun(run));
     if (attributes) await replaceHostAttributesIn(tx, runId, attributes);
     await recordCommandIn(tx, runId, { commandId, type, requestHash, result });
     await notifyOwner(tx, run.owner_id);
-    return ownerWide ? { ...result, duplicate: false } : result;
+    return { ...result, duplicate: false };
   });
 }
 
@@ -2005,7 +2007,7 @@ export async function retryMediaIn(
   tx: Queryable,
   run: Pick<StoredRun, 'id' | 'state'>,
   elementId: string,
-): Promise<CommandResult> {
+): Promise<StoredCommandResult> {
   if (run.state !== 'generating' && run.state !== 'paused' && run.state !== 'completed') {
     throw new RunCommandConflictError(
       'state',
@@ -2052,16 +2054,15 @@ export async function retryMediaIn(
  * the course, and discarding it is deleting that pending course (the run
  * ends, and a worker executing it loses its lease). A run whose course
  * exists ends when the course is deleted instead. Repeating a discard
- * answers the same; with a `command`, the repeat is told by its key. Null for
- * a run the owner cannot see.
+ * answers the same. Null for a run the owner cannot see.
  */
 export async function discardGenerationRun(
   runId: string,
   ownerId: string,
-  command?: CommandKey,
+  command: CommandKey,
 ): Promise<CommandResult | null> {
   let ended: EndedGenerationRun | undefined;
-  const apply = async (tx: Queryable, run: RunRow): Promise<CommandResult> => {
+  const apply = async (tx: Queryable, run: RunRow): Promise<StoredCommandResult> => {
     if (run.stage_id) {
       throw new RunCommandConflictError(
         'course-exists',
@@ -2076,16 +2077,30 @@ export async function discardGenerationRun(
     ended = end;
     return { state: 'ended', seq };
   };
-  let result: CommandResult | null;
-  if (command) {
-    result = await runCommand(runId, ownerId, command, { type: 'discard', content: {} }, apply);
-  } else {
-    const { withTransaction } = await provider();
-    result = await withTransaction(async (tx) => {
-      const run = await lockOwnedRunIn(tx, runId, ownerId);
-      return run ? apply(tx, run) : null;
-    });
-  }
+  const result = await runCommand(runId, ownerId, command, { type: 'discard', content: {} }, apply);
   if (ended) reportEndedGenerationRuns([ended]);
+  return result;
+}
+
+/** Resolve a late insertion on any replica, or flag an in-flight video in list_course_issues. */
+export async function readChatVideos(ownerId: string, stageId: string, refs: string[]) {
+  const result = new Map<string, 'generating' | { src: string; poster?: string }>();
+  const ids = refs.filter((ref) => ref.startsWith('gen_vid_'));
+  if (!ids.length) return result;
+  const { pool } = await provider();
+  const { rows } = await pool.query<{ id: string; output: GenerationRunMediaCheckpoint }>(
+    `SELECT r.id, s.output FROM generation_runs r JOIN generation_run_steps s
+       ON s.run_id = r.id AND s.step_id = '${MEDIA_STEP_PREFIX}' || r.id
+      WHERE ${OWNED_BY('$1')} AND stage_id = $2 AND r.id = ANY($3::text[])
+        AND state = 'ended' AND input ? 'chatVideo'
+        AND (s.output->>'status' <> 'done' OR s.completed_at > now() - interval '15 minutes')`,
+    [ownerId, stageId, ids],
+  );
+  for (const { id, output } of rows) {
+    if (output.status === 'done' || output.status === 'stored')
+      result.set(id, { src: output.assetId, poster: output.posterAssetId });
+    else if (output.status !== 'failed' && output.status !== 'skipped')
+      result.set(id, 'generating');
+  }
   return result;
 }

@@ -11,7 +11,6 @@
  * The types are imported from the server module as types only: nothing of it
  * runs in the browser.
  */
-import { CHATGPT_PLAN_API, CHATGPT_PLAN_PROVIDER_ID } from '@/lib/chatgpt-plan/shared';
 import { sendCommand } from '@/lib/utils/runtime-command';
 import {
   createRuntimeClient,
@@ -47,6 +46,7 @@ export interface ModelSettingsState {
   /** The last view read; kept while a reload is in flight. */
   view: ModelSettingsView | null;
   error?: string;
+  errorCode?: string;
 }
 
 export type ApplyResult =
@@ -75,21 +75,9 @@ export type ApplyChange = (
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
-/** The web routes that list an account's models, by the plan's id. */
-const ACCOUNT_MODELS_URLS: Readonly<Record<string, string>> = {
-  [CHATGPT_PLAN_PROVIDER_ID]: CHATGPT_PLAN_API.models,
-};
-
 /** The settings as the UI and the import of old browser settings know them. */
-function viewOf({ seq, providers, ...settings }: ModelSettings): ModelSettingsView {
-  return {
-    ...settings,
-    revision: seq === 0 ? null : seq,
-    providers: providers.map(({ accountPlan, ...provider }) => {
-      const accountModelsUrl = accountPlan && ACCOUNT_MODELS_URLS[accountPlan];
-      return accountModelsUrl ? { ...provider, accountModelsUrl } : provider;
-    }),
-  } as ModelSettingsView;
+function viewOf({ seq, ...settings }: ModelSettings): ModelSettingsView {
+  return { ...settings, revision: seq === 0 ? null : seq } as ModelSettingsView;
 }
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -139,7 +127,7 @@ export function createModelSettingsClient(fetchImpl: Fetch) {
   function showView(next: ModelSettingsState) {
     setState(next);
     const view = next.view;
-    if (next.phase !== 'ready' || !view?.providers?.some((provider) => provider.accountModelsUrl))
+    if (next.phase !== 'ready' || !view?.providers?.some((provider) => provider.accountPlan))
       return;
     // A slow provider cannot hold up the settings or replace a newer workspace/view.
     const started = sequence;
@@ -156,7 +144,12 @@ export function createModelSettingsClient(fetchImpl: Fetch) {
       if (error instanceof RuntimeApiError && error.status === 404) {
         return { phase: 'unavailable', view: null };
       }
-      return { phase: 'error', view: state.view, error: messageOf(error) };
+      return {
+        phase: 'error',
+        view: state.view,
+        error: messageOf(error),
+        errorCode: error instanceof RuntimeApiError ? error.code : undefined,
+      };
     }
   }
 
@@ -183,7 +176,7 @@ export function createModelSettingsClient(fetchImpl: Fetch) {
     if (loading && !fresh) return loading;
     const owner = workspace;
     const number = (latestRead = ++sequence);
-    setState({ ...state, phase: 'loading', error: undefined });
+    setState({ ...state, phase: 'loading', error: undefined, errorCode: undefined });
     const read = fetchView()
       .then((next) => {
         if (owner !== workspace) return idle;
@@ -259,7 +252,12 @@ export function createModelSettingsClient(fetchImpl: Fetch) {
     if (!view) {
       return state.phase === 'unavailable'
         ? { ok: false, reason: 'unavailable', message: 'Model settings are not available' }
-        : { ok: false, reason: 'failed', message: state.error ?? 'Could not load the settings' };
+        : {
+            ok: false,
+            reason: 'failed',
+            code: state.errorCode,
+            message: state.error ?? 'Could not load the settings',
+          };
     }
 
     const result = await write(view, change);

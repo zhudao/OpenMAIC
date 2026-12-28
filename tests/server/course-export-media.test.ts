@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as proxy from '@/lib/server/proxy-fetch';
+import { DOMParser } from 'linkedom';
 import JSZip from 'jszip';
 import type { ExportContext } from '@/lib/server/course-export/runner';
+import { interactivePages } from '@/lib/server/course-export/interactive';
 import { courseSnapshot } from '@/lib/server/course-export/snapshot';
 import { powerPoint, resourcePack } from '@/lib/server/course-export/slides';
+import { subtitles } from '@/lib/server/course-export/video';
 import { courseFiles } from '@/lib/server/course-export/files';
 
 const mocks = vi.hoisted(() => ({ local: vi.fn(), identify: vi.fn() }));
@@ -14,16 +18,27 @@ vi.mock('@/lib/server/course-export/assets', () => ({
   }),
 }));
 
-function context(elements: unknown[], actions: unknown[] = [], background?: unknown) {
+function context(
+  elements: unknown[],
+  actions: unknown[] = [],
+  background?: unknown,
+  slideId = 'slide',
+) {
   const canvas = {
-    id: 'slide',
+    id: slideId,
     background,
     viewportSize: 960,
     viewportRatio: 9 / 16,
     elements,
     theme: { fontName: 'Arial', fontColor: '#000', backgroundColor: '#fff', themeColors: ['#000'] },
   };
-  const scene = { id: 's', type: 'slide', content: { type: 'slide', canvas }, actions };
+  const scene = {
+    id: 's',
+    title: 'Demo',
+    type: 'slide',
+    content: { type: 'slide', canvas },
+    actions,
+  };
   return {
     source: { stage: { id: 'c' }, scenes: [scene] },
     options: { format: 'pptx' },
@@ -43,6 +58,8 @@ async function deckOf(chunks: Uint8Array[], inPack: boolean) {
 }
 
 describe('media in course exports', () => {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="16" fill="red"/></svg>';
   const video = {
     id: 'v',
     type: 'video',
@@ -54,6 +71,184 @@ describe('media in course exports', () => {
     height: 90,
     rotate: 0,
   };
+
+  it.each(['ogg', 'vorbis', 'flac', 'aac', 'webm'])(
+    'times %s speech by its bytes even when labelled MP3',
+    async (format) => {
+      const head = Buffer.alloc(64);
+      const tail = Buffer.alloc(27);
+      let clip: Buffer;
+      if (format === 'ogg' || format === 'vorbis') {
+        head.write('OggS');
+        if (format === 'ogg') {
+          head.write('OpusHead', 28);
+          head.writeUInt16LE(312, 38);
+        } else {
+          head.write('\x01vorbis', 28);
+          head.writeUInt32LE(44100, 40);
+        }
+        tail.write('OggS');
+        tail.writeBigInt64LE(BigInt(format === 'ogg' ? 144312 : 132300), 6);
+        clip = Buffer.concat([head, Buffer.alloc(1024 * 1024), tail]);
+      } else if (format === 'flac') {
+        head.write('fLaC');
+        head[4] = 128;
+        head[7] = 34;
+        head.writeBigUInt64BE((BigInt(48000) << BigInt(44)) | BigInt(144000), 18);
+        clip = head;
+      } else if (format === 'aac') {
+        // AAC-LC, 32 kHz, 250 frames of 1024 samples.
+        // Make one frame cross the probe's 1 MiB boundary.
+        const frame = Buffer.alloc(5011);
+        frame.write('fff15480001ffc', 'hex');
+        frame.writeUInt16BE((frame.length << 5) & 65535, 4);
+        frame[3] |= frame.length >>> 11;
+        clip = Buffer.alloc(250 * frame.length, frame);
+      } else {
+        const ticks = Buffer.alloc(8);
+        ticks.writeDoubleBE(3000);
+        clip = Buffer.concat([Buffer.from('1a45dfa38018538067901549a9668b448988', 'hex'), ticks]);
+      }
+      mocks.identify.mockResolvedValue({
+        bytes: clip.length,
+        mime: 'audio/mpeg',
+        async *stream() {
+          yield clip.subarray(0, 17);
+          yield clip.subarray(17, clip.length - 9);
+          yield clip.subarray(-9);
+        },
+      });
+      const ctx = context(
+        [],
+        [
+          { id: 'a', type: 'speech', text: 'First', audioId: 'voice' },
+          { id: 'b', type: 'speech', text: 'Next' },
+        ],
+      );
+      const result = await subtitles({ ...ctx, options: { format: 'subtitles-srt' } }).next();
+      expect(result.value?.toString()).toContain(
+        format === 'aac' ? '00:00:08,000 -->' : '00:00:03,000 -->',
+      );
+    },
+  );
+
+  // The browser compiler starts the next cue at 5.000s and 18.146s at 1080p.
+  it.each([
+    [1, '05,000'],
+    [6, '18,167'],
+  ])('holds a list of %i questions before the next narration', async (count, start) => {
+    const quiz = {
+      id: 'quiz',
+      stageId: 'stage',
+      title: 'Quiz',
+      order: 0,
+      type: 'quiz',
+      content: {
+        type: 'quiz',
+        questions: Array.from({ length: count }, (_, i) => ({
+          id: 'q' + i,
+          type: 'single',
+          question: 'Which phase comes next?',
+          options: ['New moon', 'First quarter', 'Full moon', 'Last quarter'],
+        })),
+      },
+      actions: [],
+    };
+
+    const ctx = context([], [{ id: 'say', type: 'speech', text: 'High tide' }]);
+    ctx.source.scenes.unshift(quiz as unknown as (typeof ctx.source.scenes)[number]);
+    const result = await subtitles({ ...ctx, options: { format: 'subtitles-srt' } }).next();
+    expect(String(result.value)).toContain(`00:00:${start} -->`);
+  });
+
+  it('times local subtitles from the narration header and a trailing movie box', async () => {
+    const mib = 1024 * 1024;
+    const wav = Buffer.alloc(mib);
+    wav.write('RIFF');
+    wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt32LE(mib, 28);
+    wav.write('data', 36);
+    wav.writeUInt32LE(2 * mib, 40);
+    const box = (name: string, ...parts: Buffer[]) => {
+      const bytes = Buffer.concat([Buffer.alloc(8), ...parts]);
+      bytes.writeUInt32BE(bytes.length);
+      bytes.write(name, 4);
+      return bytes;
+    };
+    const mvhd = Buffer.alloc(16);
+    mvhd.writeUInt32BE(1000, 12);
+    const tkhd = Buffer.alloc(84);
+    tkhd.writeUInt32BE(3500, 20);
+    tkhd.writeUInt16BE(100, 76);
+    tkhd.writeUInt16BE(80, 80);
+    const movie = box('moov', box('mvhd', mvhd), box('trak', box('tkhd', tkhd)));
+    const media = box('mdat', Buffer.alloc(mib));
+    mocks.identify.mockImplementation(async (ref: string) =>
+      ref === 'voice'
+        ? {
+            bytes: 44 + 2 * mib,
+            mime: 'audio/wav',
+            async *stream() {
+              yield wav;
+              throw new Error('Read past the narration header');
+            },
+          }
+        : {
+            bytes: media.length + movie.length,
+            mime: 'video/mp4',
+            async *stream() {
+              yield media.subarray(0, 4);
+              yield media.subarray(4);
+              yield movie.subarray(0, 6);
+              yield movie.subarray(6);
+            },
+          },
+    );
+    const ctx = context(
+      [{ ...video, poster: undefined }],
+      [
+        { id: 'a', type: 'speech', text: 'First', audioId: 'voice' },
+        { id: 'b', type: 'play_video', elementId: 'v' },
+        { id: 'c', type: 'speech', text: 'Second' },
+      ],
+    );
+    const result = await subtitles({ ...ctx, options: { format: 'subtitles-srt' } }).next();
+    expect(result.value?.toString()).toContain('00:00:05,500 -->');
+  });
+
+  it('streams the original clip to the poster endpoint before embedding it', async () => {
+    vi.stubEnv('RENDER_SERVICE_URL', 'http://localhost:9000');
+    const sent: string[] = [];
+    const request = vi.spyOn(proxy, 'proxyFetch').mockImplementation(async (_, init) => {
+      sent.push(await new Response(init?.body).text());
+      return new Response('poster', {
+        headers: { 'content-type': 'image/png', 'x-openmaic-render-owner-bound': '1' },
+      });
+    });
+    try {
+      mocks.identify.mockResolvedValue({
+        bytes: 4,
+        mime: 'video/mp4',
+        async *stream() {
+          yield Buffer.from('cl');
+          yield Buffer.from('ip');
+        },
+      });
+      const chunks = [];
+      for await (const part of powerPoint(context([{ ...video, poster: undefined }])))
+        chunks.push(part);
+      expect(sent).toEqual(['clip']);
+      const zip = await deckOf(chunks, false);
+      const media = await Promise.all(
+        zip.file(/^ppt\/media\//).map((entry) => entry.async('string')),
+      );
+      expect(media).toEqual(expect.arrayContaining(['clip', 'poster']));
+    } finally {
+      request.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it.each([powerPoint, resourcePack])('streams repeated clips and audio in %s', async (make) => {
     mocks.identify.mockImplementation(async (ref: string) => {
@@ -188,9 +383,88 @@ describe('media in course exports', () => {
     expect(slide).toContain('<p:bg>');
   });
 
+  it.each([powerPoint, resourcePack])(
+    'keeps picture and link relationships distinct in %s',
+    async (make) => {
+      const vector = 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
+      const png =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKAQMAAAC3/F3+AAAAA1BMVEVGgrQW1EH0AAAAC0lEQVQI12NgwAcAAB4AAW6FRzIAAAAASUVORK5CYII=';
+      const image = { type: 'image', top: 100, width: 80, height: 80, rotate: 0 };
+      const next = { type: 'slide', target: 'next' };
+      const web = { type: 'web', target: 'https://example.org/lesson' };
+      const ctx = context([
+        { ...image, id: 'svg-slide', left: 40, src: vector, link: next },
+        { ...image, id: 'png-web', left: 160, src: png, link: web },
+        {
+          ...image,
+          id: 'text',
+          type: 'text',
+          left: 280,
+          content: '<p>Next</p>',
+          link: next,
+          defaultFontName: 'Arial',
+          defaultColor: '#000000',
+        },
+        { ...image, id: 'svg-web', left: 400, src: vector, link: web },
+        { ...image, id: 'png-slide', left: 520, src: png, link: next },
+        { ...video, top: 100, left: 640, src: 'data:video/mp4;base64,AQID', poster: png },
+      ]);
+      const second = context([], [], undefined, 'next').source.scenes[0]!;
+      const chunks = [];
+      for await (const chunk of make({
+        ...ctx,
+        source: { ...ctx.source, scenes: [...ctx.source.scenes, { ...second, id: 'second' }] },
+      }))
+        chunks.push(chunk);
+      const zip = await deckOf(chunks, make === resourcePack);
+      const parse = async (path: string) =>
+        new DOMParser().parseFromString(await zip.file(path)!.async('string'), 'text/xml');
+      const slide = await parse('ppt/slides/slide1.xml');
+      async function relationships(number: number) {
+        const rels = await parse(`ppt/slides/_rels/slide${number}.xml.rels`);
+        const entries = Array.from(rels.getElementsByTagName('Relationship'));
+        const ids = entries.map((rel) => rel.getAttribute('Id'));
+        expect(new Set(ids).size).toBe(ids.length);
+        return entries;
+      }
+      const entries = await relationships(1);
+      await relationships(2);
+
+      const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+      function references(tag: string, attr: string) {
+        return Array.from(slide.getElementsByTagName(tag))
+          .filter((node) => node.getAttribute('action') !== 'ppaction://media')
+          .map((node) => {
+            const id = node.getAttribute(attr);
+            const rel = entries.find((entry) => entry.getAttribute('Id') === id);
+            return [
+              rel?.getAttribute('Type'),
+              rel?.getAttribute('Target'),
+              rel?.getAttribute('TargetMode'),
+            ];
+          });
+      }
+      const picture = (name: string) => [office + 'image', '../media/image-1-' + name, null];
+      expect(references('a:blip', 'r:embed')).toEqual([
+        picture('1.png'),
+        picture('3.png'),
+        picture('4.png'),
+        picture('6.png'),
+        picture('9.png'),
+      ]);
+      expect(references('asvg:svgBlip', 'r:embed')).toEqual([picture('2.svg'), picture('5.svg')]);
+      const jump = [office + 'slide', 'slide2.xml', null];
+      const url = [office + 'hyperlink', web.target, 'External'];
+      expect(references('a:hlinkClick', 'r:id')).toEqual([jump, url, jump, url, jump]);
+      const clip = '../media/media-1-7.mp4';
+      expect(references('a:videoFile', 'r:link')).toEqual([[office + 'video', clip, null]]);
+      expect(references('p14:media', 'r:embed')).toEqual([
+        ['http://schemas.microsoft.com/office/2007/relationships/media', clip, null],
+      ]);
+    },
+  );
+
   it('preserves inline pictures and renders an SVG preview from its source', async () => {
-    const svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="16" fill="red"/></svg>';
     const image = { type: 'image', left: 0, top: 0, width: 40, height: 40, rotate: 0 };
     const file = powerPoint(
       context([
@@ -241,34 +515,42 @@ describe('media in course exports', () => {
       mime: 'audio/mpeg',
       read: vi.fn(async () => new Uint8Array([1, 2, 3])),
     };
-    const snapshot = await courseSnapshot(
-      ctx,
-      { find: async () => file, close() {} },
-      { inline: async (html) => html, unavailableHosts: new Set(), close() {} },
-      { playback: true },
-    );
-    expect([...snapshot.files.values()][0]?.read).toBe(file.read);
+    const pages = interactivePages(ctx.ownerId, ctx.signal);
+    try {
+      const snapshot = await courseSnapshot(ctx, { find: async () => file, close() {} }, pages, {
+        playback: true,
+      });
+      expect([...snapshot.files.values()][0]?.read).toBe(file.read);
+    } finally {
+      pages.close();
+    }
   });
 
-  it.each(['course-package', 'html', 'pptx', 'resource-pack'] as const)(
-    'budgets local audio by how %s reads it',
-    async (format) => {
-      mocks.local.mockResolvedValue({
-        size: 21 * 1024 * 1024,
-        path: 'package.json',
-        contentType: 'audio/mpeg',
-      });
-      const ctx = context([]);
-      const course = await courseFiles({ ...ctx, options: { ...ctx.options, format } });
-      try {
-        for (let i = 0; i < 9; i++)
-          expect(await course.find('/api/classroom-media/c/audio/' + i + '.mp3')).not.toBeNull();
-        const last = await course.find('/api/classroom-media/c/audio/last.mp3');
-        if (format === 'pptx' || format === 'resource-pack') expect(last?.stream).toBeDefined();
-        else expect(last).toBeNull();
-      } finally {
-        course.close();
-      }
-    },
-  );
+  it.each([
+    'course-package',
+    'html',
+    'pptx',
+    'resource-pack',
+    'video',
+    'video-project',
+    'subtitles-srt',
+    'subtitles-vtt',
+  ] as const)('budgets local audio by how %s reads it', async (format) => {
+    mocks.local.mockResolvedValue({
+      size: 21 * 1024 * 1024,
+      path: 'package.json',
+      contentType: 'audio/mpeg',
+    });
+    const ctx = context([]);
+    const course = await courseFiles({ ...ctx, options: { ...ctx.options, format } });
+    try {
+      for (let i = 0; i < 9; i++)
+        expect(await course.find('/api/classroom-media/c/audio/' + i + '.mp3')).not.toBeNull();
+      const last = await course.find('/api/classroom-media/c/audio/last.mp3');
+      if (format !== 'course-package' && format !== 'html') expect(last?.stream).toBeDefined();
+      else expect(last).toBeNull();
+    } finally {
+      course.close();
+    }
+  });
 });

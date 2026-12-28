@@ -40,6 +40,8 @@ import {
 } from './schema/pbl-studies';
 import {
   ClassroomChatId,
+  ClassroomChatList,
+  ListClassroomChatsQuery,
   ClassroomChatPosition,
   ClassroomChatControllerToken,
   ClassroomChatSelection,
@@ -136,14 +138,7 @@ import {
 } from './schema/materials';
 import { NotificationFrame, ResourceChanged } from './schema/notifications';
 import {
-  RegisterRenderBody,
   RENDER_PART_BYTES,
-  RenderId,
-  RenderList,
-  RenderSnapshot,
-  RenderStatus,
-} from './schema/renders';
-import {
   ImportId,
   ImportList,
   ImportSnapshot,
@@ -183,6 +178,7 @@ import {
  * types. A nested schema equal to one of these is written as a reference.
  */
 export const namedSchemas = {
+  ClassroomChatList,
   ClassroomChatPosition,
   ClassroomChatControllerToken,
   ClassroomChatSelection,
@@ -274,10 +270,6 @@ export const namedSchemas = {
   MoveMaterialBody,
   MaterialFolder,
   MaterialFolderList,
-  RenderStatus,
-  RenderSnapshot,
-  RenderList,
-  RegisterRenderBody,
   ImportStatus,
   ImportSnapshot,
   ImportList,
@@ -346,7 +338,6 @@ const FolderParams = Type.Object({ id: FolderId });
 const SessionParams = Type.Object({ id: SessionId });
 const MaterialParams = Type.Object({ id: MaterialId });
 const MaterialFolderParams = Type.Object({ id: MaterialFolderId });
-const RenderParams = Type.Object({ id: RenderId });
 const ImportParams = Type.Object({ id: ImportId });
 const ExportParams = Type.Object({ id: ExportId });
 
@@ -422,7 +413,7 @@ export const operations = {
     tag: 'generations',
     summary: 'Start generating a course',
     description:
-      'The receipt names the new generation. 429 ACTIVE_RUN_LIMIT when the owner already has the configured number of generations in progress or waiting for their outline. 403 when a model or service the generation needs is not authorized. A host may refuse a start with a status and code of its own.',
+      'The receipt names the new generation. 429 ACTIVE_RUN_LIMIT when the owner already has the configured number of generations in progress or waiting for their outline. 403 when a model or service the generation needs is not authorized. A host may refuse a start with a status and code of its own. 500 START_CHECK_FAILED when the host could not be asked.',
     body: StartGenerationBody,
     maxBodyBytes: START_BODY_BYTES,
     command: true,
@@ -517,6 +508,22 @@ export const operations = {
     query: AfterSeqQuery,
     response: { kind: 'sse', frame: GenerationStreamFrame, description: 'The event stream' },
     errors: [400, 404, 429],
+  },
+  listClassroomChats: {
+    method: 'GET',
+    path: '/v1/classroom-chats',
+    tag: 'classroom-chats',
+    summary: "The caller's classroom chats for one readable course",
+    description:
+      'Newest creation first, then descending chat id. Each summary describes the opening question or discussion. Read the snapshot for the current turn. Restart pagination after a change of identity. An invalid cursor answers 400, a retired identity 403, an inaccessible course 404 and an unavailable access check 503.',
+    query: ListClassroomChatsQuery,
+    response: {
+      kind: 'json',
+      status: 200,
+      schema: ClassroomChatList,
+      description: 'A page of classroom chats',
+    },
+    errors: [400, 403, 404, 503, 501],
   },
   startClassroomChat: {
     method: 'POST',
@@ -1202,88 +1209,6 @@ export const operations = {
     response: receipt('Accepted'),
     errors: [400, 403, 404, 409, 503],
   },
-  listRenders: {
-    method: 'GET',
-    path: '/v1/renders',
-    tag: 'renders',
-    summary: 'Whether videos can be rendered, and the owner’s video exports',
-    description:
-      'All of them in one answer, without pages: one is removed 30 minutes after it ended.',
-    response: { kind: 'json', status: 200, schema: RenderList, description: 'The exports' },
-    errors: [],
-  },
-  registerRender: {
-    method: 'POST',
-    path: '/v1/renders',
-    tag: 'renders',
-    summary: 'Register a video export',
-    description:
-      'The archive is the project ZIP the classroom compiles. The receipt names the new export; send the parts and complete it. 501 RENDER_UNAVAILABLE where no render service is set up; 413 INVALID_SIZE for an archive that is too large; 429 RENDER_QUEUE_FULL; 429 ACTIVE_RENDER_LIMIT while the owner has as many unfinished exports as it may have. One whose upload is not complete does not stand in the way: it is cancelled to make room.',
-    body: RegisterRenderBody,
-    maxBodyBytes: SMALL_BODY_BYTES,
-    command: true,
-    response: receipt('Accepted; the receipt names the new export'),
-    errors: [400, 403, 409, 413, 429, 501, 503],
-  },
-  putRenderPart: {
-    method: 'PUT',
-    path: '/v1/renders/{id}/parts/{number}',
-    tag: 'renders',
-    summary: 'Send one part of the archive',
-    description:
-      'In order. Part `number`, from 1, holds the bytes from `(number - 1) * partBytes`. A part already received may be sent again, and changes nothing. 409 UPLOAD_INCOMPLETE while a part before it is missing; 400 INVALID_PART for a part the archive does not have, that has another size, or whose bytes are not those received before; 404 once the upload is complete or given up.',
-    params: Type.Object({
-      id: RenderId,
-      number: Type.String({ pattern: '^[1-9][0-9]{0,5}$' }),
-    }),
-    maxBodyBytes: RENDER_PART_BYTES,
-    response: { kind: 'json', status: 200, schema: RenderSnapshot, description: 'The export' },
-    errors: [400, 403, 404, 409, 413, 503],
-  },
-  completeRender: {
-    method: 'POST',
-    path: '/v1/renders/{id}/complete',
-    tag: 'renders',
-    summary: 'Complete the upload, and queue the export',
-    description: '409 UPLOAD_INCOMPLETE while parts are missing. 404 once it was given up.',
-    params: RenderParams,
-    command: true,
-    response: receipt('Accepted'),
-    errors: [400, 403, 404, 409, 503],
-  },
-  cancelRender: {
-    method: 'POST',
-    path: '/v1/renders/{id}/cancel',
-    tag: 'renders',
-    summary: 'Cancel an export, or give up its upload',
-    description: 'One that has ended stays as it is.',
-    params: RenderParams,
-    command: true,
-    response: receipt('Accepted'),
-    errors: [400, 403, 404, 409, 503],
-  },
-  getRenderSnapshot: {
-    method: 'GET',
-    path: '/v1/renders/{id}/snapshot',
-    tag: 'renders',
-    summary: 'The current state of a video export',
-    description:
-      'Every read and command answers 404 alike for an export that does not exist, has expired or is another owner’s.',
-    params: RenderParams,
-    response: { kind: 'json', status: 200, schema: RenderSnapshot, description: 'The snapshot' },
-    errors: [404],
-  },
-  getRenderContent: {
-    method: 'GET',
-    path: '/v1/renders/{id}/content',
-    tag: 'renders',
-    summary: 'The rendered video',
-    description:
-      'The whole MP4 as a download; there are no ranges. 404 unless the export has succeeded.',
-    params: RenderParams,
-    response: { kind: 'bytes', description: 'The video' },
-    errors: [404],
-  },
   listImports: {
     method: 'GET',
     path: '/v1/imports',
@@ -1362,13 +1287,13 @@ export const operations = {
     tag: 'exports',
     summary: 'Export a course as a file',
     description:
-      'Whoever may read the course may export it. The file has the course as it is now, whatever happens to it afterwards; the export and its file are the caller’s. The receipt names the new export: read its snapshot until it has ended, then its content. 501 STORAGE_UNSUPPORTED where the host’s own file storage cannot hold the file; 429 EXPORT_QUEUE_FULL; 429 ACTIVE_EXPORT_LIMIT while the owner has as many unfinished exports as it may have.',
+      'Whoever may read the course may export it. The file has the course as it is now, whatever happens to it afterwards; the export and its file are the caller’s. The receipt names the new export: read its snapshot until it has ended, then its content. 501 STORAGE_UNSUPPORTED where the host’s own file storage cannot hold the file; 501 RENDER_UNAVAILABLE for video and video-project while no render service of this version answers; 429 EXPORT_QUEUE_FULL; 429 ACTIVE_EXPORT_LIMIT while the owner has as many unfinished exports as it may have; what a render service makes is counted on its own.',
     params: CourseParams,
     body: StartExportBody,
     maxBodyBytes: SMALL_BODY_BYTES,
     command: true,
     response: receipt('Accepted; the receipt names the new export'),
-    errors: [400, 403, 404, 409, 413, 429, 503],
+    errors: [400, 403, 404, 409, 413, 429, 501, 503],
   },
   listExports: {
     method: 'GET',

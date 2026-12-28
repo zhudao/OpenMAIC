@@ -89,6 +89,9 @@ vi.mock('@/components/ui/select', async () => {
 
 import { GenerationToolbar } from '@/components/generation/generation-toolbar';
 import { ChatGPTPlanAccount } from '@/components/settings/chatgpt-plan-account';
+import { ServerSettingsGate, applyErrorText } from '@/components/settings/server-settings';
+import { applyErrorText as slotErrorText } from '@/components/settings/models/slot-meta';
+import { lineText } from '@/components/settings/models/station-text';
 import { ModelServicesPanel } from '@/components/settings/model-services';
 import { ModelMap } from '@/components/settings/models/model-map';
 import { SlotPicker } from '@/components/settings/models/slot-picker';
@@ -213,6 +216,39 @@ function pickInPopover(text: string) {
 }
 
 describe('Model Services → provider changes', () => {
+  it('translates a failed settings read and keeps the server message out of the sentence', async () => {
+    const client = createModelSettingsClient(async () =>
+      Response.json(
+        { error: { code: 'RUNTIME_UNAVAILABLE', message: 'Server diagnostic' } },
+        { status: 503 },
+      ),
+    );
+    const props = { client, children: vi.fn(() => null) };
+    mount(createElement(ServerSettingsGate, props));
+    await flush();
+    expect(props.children).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(zhCN.errors.RUNTIME_UNAVAILABLE);
+    expect(document.body.textContent).not.toContain('Server diagnostic');
+  });
+
+  it('keeps the server diagnostic off an invalid model card', () => {
+    const view = makeView();
+    const slot = {
+      ...view.slots[0]!,
+      effective: { status: 'invalid' as const, message: 'Server diagnostic' },
+    };
+    expect(lineText(view, slot, (key) => key)).toMatchObject({
+      value: 'settings.modelSettings.card.invalid',
+      source: '',
+    });
+  });
+
+  it.each([applyErrorText, slotErrorText])('translates a refused settings change', (sentence) => {
+    const refusal = { reason: 'failed', code: 'OWNER_BUSY', message: 'Server diagnostic' };
+    const t = (key: string) => (key === 'errors.OWNER_BUSY' ? zhCN.errors.OWNER_BUSY : '');
+    expect(sentence(refusal, t)).toBe(zhCN.errors.OWNER_BUSY);
+  });
+
   it("saves a service's key as a workspace provider and fills the empty default model", async () => {
     const view = makeView();
     const added = { ...view, providers: [workspaceProvider('acme')] };
@@ -270,10 +306,10 @@ describe('Model Services → provider changes', () => {
   });
 
   it('shows the marked account recovery message when refreshing the ChatGPT models', async () => {
-    const message = 'Review the limit at https://chatgpt.com/settings/usage.';
+    const messageKey = 'settings.chatgptPlan.usageLimit';
     vi.stubGlobal('fetch', async () =>
       Response.json(
-        { success: false, errorCode: 'PROVIDER_ACTION_REQUIRED', error: message },
+        { error: { code: 'PROVIDER_ACTION_REQUIRED', message: 'In English', messageKey } },
         { status: 429 },
       ),
     );
@@ -289,7 +325,8 @@ describe('Model Services → provider changes', () => {
     );
     click(byText('settings.chatgptPlan.refreshModels'));
     await flush();
-    expect(document.body.textContent).toContain(message);
+    expect(document.body.textContent).toContain(messageKey);
+    expect(document.body.textContent).not.toContain('In English');
   });
 
   it('offers the ChatGPT account only on the international Token Plan page', async () => {
@@ -307,12 +344,7 @@ describe('Model Services → provider changes', () => {
     let state = 'disconnected';
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () =>
-        Response.json({
-          success: true,
-          status: { available: true, state, noticeAcknowledged: true },
-        }),
-      ),
+      vi.fn(async () => Response.json({ available: true, state, noticeAcknowledged: true })),
     );
     const { apply } = recordingApply(() => view);
     const panel = mount(
@@ -374,26 +406,20 @@ describe('Model Services → provider changes', () => {
         const path = String(input);
         if (path.endsWith('/sign-in'))
           return Response.json({
-            success: true,
-            signIn: {
-              authorizationUrl: 'https://example.invalid/approve',
-              attemptId: 'receipt',
-              flow: 'paste',
-              expiresAt: Date.now() + 60000,
-            },
+            url: 'https://example.invalid/approve',
+            attemptId: 'receipt',
+            flow: 'paste',
+            expiresAt: Date.now() + 60000,
           });
-        if (path.endsWith('/callback')) {
+        if (path.endsWith('/complete-sign-in')) {
           connected = true;
-          return Response.json({ success: true });
+          return Response.json({ outcome: 'connected' });
         }
-        if (path.includes('/models')) return Response.json({ success: true, models: [offered] });
+        if (path.includes('/models')) return Response.json({ models: [offered] });
         return Response.json({
-          success: true,
-          status: {
-            available: true,
-            state: connected ? 'connected' : 'disconnected',
-            noticeAcknowledged: true,
-          },
+          available: true,
+          state: connected ? 'connected' : 'disconnected',
+          noticeAcknowledged: true,
         });
       });
       try {
@@ -430,17 +456,14 @@ describe('Model Services → provider changes', () => {
     const fetchMock = vi.fn(async (path: string) => {
       if (path.endsWith('/disconnect')) {
         state = 'disconnected';
-        return Response.json({ success: true, revoked: false });
+        return Response.json({ revoked: false });
       }
       if (path.endsWith('/forget-registration')) registered = false;
       return Response.json({
-        success: true,
-        status: {
-          available: true,
-          state,
-          noticeAcknowledged: true,
-          canForgetRegistration: state === 'disconnected' && registered,
-        },
+        available: true,
+        state,
+        noticeAcknowledged: true,
+        canForgetRegistration: state === 'disconnected' && registered,
       });
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -468,7 +491,9 @@ describe('Model Services → provider changes', () => {
     expect(document.body.textContent).not.toContain('settings.chatgptPlan.reconnectHint');
   });
   it.each([
-    ['sign-in-denied', 'errorDenied'],
+    ['denied', 'errorDenied'],
+    ['expired', 'errorExpired'],
+    ['failed', 'errorFailed'],
     ['account-mismatch', 'errorAccountMismatch'],
     ['sharing-disabled', 'sharingDisabled'],
     ['cancel', 'sharingDisabled'],
@@ -480,15 +505,12 @@ describe('Model Services → provider changes', () => {
         Response.json(
           path.endsWith('/sign-in')
             ? {
-                success: true,
-                signIn: {
-                  authorizationUrl: 'https://example.invalid/approve',
-                  attemptId: 'receipt',
-                  flow: 'loopback',
-                  expiresAt: Date.now() + 60000,
-                },
+                url: 'https://example.invalid/approve',
+                attemptId: 'receipt',
+                flow: 'browser',
+                expiresAt: Date.now() + 60000,
               }
-            : { success: true, outcome: outcome === 'cancel' ? 'cancelled' : outcome },
+            : { outcome: outcome === 'cancel' ? 'cancelled' : outcome },
         ),
       );
       vi.stubGlobal('fetch', calls);
@@ -519,14 +541,8 @@ describe('Model Services → provider changes', () => {
           });
         }
         expect(calls).toHaveBeenCalledWith(
-          '/api/chatgpt-plan/attempt',
-          expect.objectContaining({
-            body: JSON.stringify(
-              outcome === 'cancel'
-                ? { attemptId: 'receipt', cancel: true }
-                : { attemptId: 'receipt' },
-            ),
-          }),
+          `/api/v1/plans/chatgpt-plan/sign-ins/receipt/${outcome === 'cancel' ? 'cancel' : 'check'}`,
+          expect.objectContaining({ method: 'POST' }),
         );
         expect(document.body.textContent).not.toContain('settings.chatgptPlan.waiting');
         expect(document.body.textContent).toContain(`settings.chatgptPlan.${expectedMessage}`);
@@ -541,10 +557,34 @@ describe('Model Services → provider changes', () => {
     },
   );
 
+  it('words a refused sign-in itself: by message key, else reason, else code', async () => {
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    const status = { available: true, state: 'disconnected' as const, noticeAcknowledged: true };
+    planAccount.current = { status, statusFailed: false, loadStatus: vi.fn(async () => status) };
+    let error: Record<string, string> = {};
+    vi.stubGlobal('fetch', async () => Response.json({ error }, { status: 502 }));
+    mount(createElement(ChatGPTPlanAccount, { save: vi.fn() }));
+    try {
+      for (const [refusal, expected] of [
+        [{ messageKey: 'settings.chatgptPlan.usageLimit' }, 'settings.chatgptPlan.usageLimit'],
+        [{ reason: 'reauth-required' }, 'settings.chatgptPlan.reauthRequired'],
+        [{}, zhCN.errors.UPSTREAM_ERROR],
+      ] as const) {
+        error = { code: 'UPSTREAM_ERROR', message: 'written by the server', ...refusal };
+        click(byText('settings.chatgptPlan.signIn'));
+        await flush();
+        expect(document.querySelector('.text-destructive')?.textContent).toContain(expected);
+        expect(document.body.textContent).not.toContain('written by the server');
+      }
+    } finally {
+      vi.mocked(window.open).mockRestore();
+    }
+  });
+
   it('shows a failed welcome acknowledgement in the dialog and still lets the user reach disconnect', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => Response.json({ success: false }, { status: 503 })),
+      vi.fn(async () => Response.json({}, { status: 503 })),
     );
     planAccount.current = {
       status: { available: true, state: 'connected', noticeAcknowledged: false },
@@ -578,11 +618,8 @@ describe('Model Services → provider changes', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (path) => {
-        if (path === '/api/chatgpt-plan/notice') acknowledged = true;
-        return Response.json({
-          success: true,
-          status: { available: true, state, noticeAcknowledged: acknowledged },
-        });
+        if (path === '/api/v1/plans/chatgpt-plan/acknowledge-notice') acknowledged = true;
+        return Response.json({ available: true, state, noticeAcknowledged: acknowledged });
       }),
     );
     const { apply } = recordingApply(() => view);
@@ -863,9 +900,7 @@ describe("the server's providers wherever chat models are offered", () => {
     const plan = { ...chatPreset, id: 'chatgpt-plan', name: 'ChatGPT plan' };
     const view = makeView({
       presets: [plan],
-      providers: [
-        { ...workspaceProvider(plan.id, plan), accountModelsUrl: '/api/chatgpt-plan/models' },
-      ],
+      providers: [{ ...workspaceProvider(plan.id, plan), accountPlan: 'chatgpt-plan' }],
     });
     let state = 'connected';
     vi.stubGlobal(
@@ -874,7 +909,7 @@ describe("the server's providers wherever chat models are offered", () => {
         Response.json(
           path === MODEL_SETTINGS_URL
             ? modelSettingsAnswer(view)
-            : { success: true, status: { available: true, state, noticeAcknowledged: true } },
+            : { available: true, state, noticeAcknowledged: true },
         ),
       ),
     );
@@ -890,7 +925,7 @@ describe("the server's providers wherever chat models are offered", () => {
         }),
       );
       await flush();
-      expect(fetch).toHaveBeenCalledWith('/api/chatgpt-plan/status', expect.anything());
+      expect(fetch).toHaveBeenCalledWith('/api/v1/plans/chatgpt-plan', expect.anything());
 
       state = 'reauth-required';
       mount(createElement(TokenPlanSettings, { view, apply: vi.fn() }));
@@ -934,12 +969,7 @@ describe("the server's providers wherever chat models are offered", () => {
     let state = 'connected';
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () =>
-        Response.json({
-          success: true,
-          status: { available: true, state, noticeAcknowledged: true },
-        }),
-      ),
+      vi.fn(async () => Response.json({ available: true, state, noticeAcknowledged: true })),
     );
     const llm = view.slots.find((slot) => slot.slot === 'llm')!.effective;
     if (llm.status !== 'assigned') throw new Error('Expected assigned model');
@@ -967,7 +997,7 @@ describe("the server's providers wherever chat models are offered", () => {
         }),
       );
       expect(
-        vi.mocked(fetch).mock.calls.filter(([path]) => path === '/api/chatgpt-plan/status'),
+        vi.mocked(fetch).mock.calls.filter(([path]) => path === '/api/v1/plans/chatgpt-plan'),
       ).toHaveLength(1);
       await flush();
       click(document.querySelector<HTMLElement>('button[aria-label$="/ gpt"]')!);

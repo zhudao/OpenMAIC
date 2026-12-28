@@ -141,6 +141,10 @@ jobs:
             tests/kernel/server/course-edit.pg.test.ts \
             tests/kernel/server/course-generation.pg.test.ts \
             tests/kernel/server/courses.pg.test.ts \
+            tests/kernel/server/classroom-access.pg.test.ts \
+            tests/kernel/server/classroom-list.pg.test.ts \
+            tests/kernel/server/classroom-list-identity.pg.test.ts \
+            tests/kernel/server/classroom-read.pg.test.ts \
             tests/kernel/server/generations.pg.test.ts \
             tests/kernel/server/materials.pg.test.ts \
             tests/kernel/server/media-generations.pg.test.ts \
@@ -148,6 +152,7 @@ jobs:
             tests/kernel/server/notifications.pg.test.ts \
             tests/kernel/server/pbl-studies.pg.test.ts \
             tests/kernel/server/pbl-workspace.pg.test.ts \
+            tests/kernel/server/plans.pg.test.ts \
             tests/kernel/server/profile.pg.test.ts \
             tests/kernel/server/quizzes.pg.test.ts \
             tests/kernel/server/session-run-wrapping.pg.test.ts \
