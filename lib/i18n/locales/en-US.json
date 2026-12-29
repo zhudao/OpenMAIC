@@ -243,7 +243,7 @@
     "success": "Classroom imported successfully",
     "error": {
       "invalidZip": "Invalid file. Please select a .maic.zip or .pptx file.",
-      "damaged": "This classroom file is incomplete or damaged. Export the classroom again and import the new file.",
+      "damaged": "This file is damaged or incomplete. Export or download it again.",
       "newerVersion": "This classroom was exported from a newer version of OpenMAIC. Update OpenMAIC, then import it again.",
       "tooLarge": "This classroom is too large. A classroom file can be up to 1 GB, and each image, audio or video in it up to 200 MB.",
       "storageFull": "Your storage is full. Delete classrooms or materials you no longer need, then try again.",
@@ -928,6 +928,7 @@
   "pbl": {
     "emptyProject": "PBL project has not been generated yet. Please create via course generation.",
     "v2": {
+      "guidedHistoryConflict": "Your study history could not be reconciled. Your records are unchanged. Contact course support.",
       "hero": {
         "title": "Project-Based Learning",
         "stage": "Stages",
@@ -1048,6 +1049,10 @@
         "pdfNoText": "No extractable text found in this PDF.",
         "imageUploadFailed": "Could not upload the image. Try again later.",
         "imageTooLargeNoStorage": "Image too large to attach without storage configured (max 2 MB locally).",
+        "revisionFirst": "Let's pause here before moving on.",
+        "revisionSecond": "This still needs one more revision pass.",
+        "revisionFurther": "Please keep revising this before we move on.",
+        "revisionNextSteps": "Use the task review above to tighten the one or two points that most affect the next step. Submit the revision on the right, and I'll review it again.",
         "imageNeedsCaptionNoVision": "The current model can't read images. Add a text description of the image before submitting, or switch to a vision-capable model in Settings.",
         "unsupportedFileType": "Unsupported file type. Only text files (.txt, .md, .csv, .json, .py, …) and PDF are accepted.",
         "pasteTab": "Paste text / image",
@@ -1234,7 +1239,7 @@
     "fileTooLarge": "File too large. Compress or split the file and try again.",
     "courseMaterialCountLimit": "You can upload up to 5 course material files",
     "courseMaterialTotalSizeLimit": "The files for this course exceed the {{size}} total limit.",
-    "unsupportedCourseMaterial": "{{parser}} can't read this file type. Supported: {{formats}}",
+    "unsupportedCourseMaterial": "{{parser}} can't read {{files}}. Supported: {{formats}}",
     "unsupportedMaterialFormat": "This format isn't supported by the current extractor. Switch the extractor or pick a different file.",
     "materialQuotaExceeded": "Your material storage is full. Delete some materials and try again.",
     "materialUploadFailed": "Uploading {{name}} failed. Please try again.",

@@ -243,7 +243,7 @@
     "success": "Aula importada correctamente",
     "error": {
       "invalidZip": "Archivo no válido. Selecciona un archivo .maic.zip o .pptx.",
-      "damaged": "Este archivo de aula está incompleto o dañado. Vuelve a exportar el aula e importa el archivo nuevo.",
+      "damaged": "El archivo está dañado o incompleto. Vuelve a exportarlo o descargarlo.",
       "newerVersion": "Esta aula se exportó desde una versión más reciente de OpenMAIC. Actualiza OpenMAIC y vuelve a importarla.",
       "tooLarge": "Esta aula es demasiado grande. Un archivo de aula puede tener hasta 1 GB, y cada imagen, audio o video que contiene, hasta 200 MB.",
       "storageFull": "Tu almacenamiento está lleno. Elimina aulas o materiales que ya no necesites e inténtalo de nuevo.",
@@ -928,6 +928,7 @@
   "pbl": {
     "emptyProject": "El proyecto de ABP aún no se ha generado. Créalo desde la generación de cursos.",
     "v2": {
+      "guidedHistoryConflict": "No se pudo conciliar tu progreso. Tus registros no cambiaron. Contacta con el soporte del curso.",
       "hero": {
         "title": "Aprendizaje basado en proyectos",
         "stage": "Etapas",
@@ -1048,6 +1049,10 @@
         "pdfNoText": "No se encontró texto extraíble en este PDF.",
         "imageUploadFailed": "No se pudo subir la imagen. Inténtalo de nuevo más tarde.",
         "imageTooLargeNoStorage": "La imagen es demasiado grande para adjuntarla sin almacenamiento configurado (máx. 2 MB en local).",
+        "revisionFirst": "Hagamos una pausa antes de avanzar.",
+        "revisionSecond": "Hace falta una revisión más.",
+        "revisionFurther": "Sigue ajustando tu trabajo antes de avanzar.",
+        "revisionNextSteps": "Revisa los comentarios de arriba y mejora uno o dos puntos clave para el siguiente paso. Vuelve a enviar tu trabajo a la derecha y lo revisaré otra vez.",
         "imageNeedsCaptionNoVision": "El modelo actual no puede leer imágenes. Agrega una descripción de texto de la imagen antes de entregar, o cambia a un modelo con visión en Configuración.",
         "unsupportedFileType": "Tipo de archivo no compatible. Solo se aceptan archivos de texto (.txt, .md, .csv, .json, .py, …) y PDF.",
         "pasteTab": "Pegar texto / imagen",
@@ -1234,7 +1239,7 @@
     "fileTooLarge": "El archivo es demasiado grande. Comprímelo o divídelo e inténtalo de nuevo.",
     "courseMaterialCountLimit": "Puedes subir hasta 5 archivos de material del curso",
     "courseMaterialTotalSizeLimit": "Los materiales del curso pueden sumar hasta {{size}}.",
-    "unsupportedCourseMaterial": "{{parser}} no admite este tipo de archivo. Formatos admitidos: {{formats}}",
+    "unsupportedCourseMaterial": "{{parser}} no puede leer {{files}}. Formatos admitidos: {{formats}}",
     "unsupportedMaterialFormat": "El extractor actual no admite este formato. Cambia de extractor o elige otro archivo.",
     "materialQuotaExceeded": "Tu almacenamiento de materiales está lleno. Elimina algunos materiales e inténtalo de nuevo.",
     "materialUploadFailed": "No se pudo subir {{name}}. Inténtalo de nuevo.",

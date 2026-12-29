@@ -55,6 +55,7 @@ export type Entry = { version: 1; state: State } & (
   | { type: 'replace'; command: { question: string; position: Position | null; turnSeq: number } }
   | { type: 'output'; executionId: string; events: TurnEvent[] }
   | { type: 'checkpoint'; history: Checkpoint }
+  | { type: 'whiteboard_published' }
   | { type: 'continue' | 'interrupted' | 'heartbeat' | 'progress' | 'leave' | 'stop' }
 );
 function valid(ok: unknown): asserts ok {
@@ -264,6 +265,9 @@ async function tail(
             if (e.text) markers.push({ type: 'text', messageId: e.messageId, displayed });
           } else if (
             e.type !== 'action' &&
+            e.type !== 'whiteboard_base' &&
+            e.type !== 'whiteboard_edit' &&
+            e.type !== 'whiteboard_panel' &&
             e.type !== 'cue_user' &&
             e.type !== 'generated' &&
             e.type !== 'step_end'

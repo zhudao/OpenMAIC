@@ -1,7 +1,11 @@
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 import { notifyDurableAgentEvent } from '@/lib/server/agent-runtime/event-notify-bus';
 import { randomUUID } from 'node:crypto';
-import { PgRuntimeStore, type Queryable } from '@openmaic/storage/runtime/pg';
+import {
+  PgRuntimeStore,
+  type PgRuntimeStoreOptions,
+  type Queryable,
+} from '@openmaic/storage/runtime/pg';
 import {
   NATIVE_CHAT_KIND,
   NATIVE_CHAT_PREFIX,
@@ -13,9 +17,14 @@ import { principalFromStoredOwner } from '@/lib/server/identity/stored-owner';
 import { runOwnerTransaction, type TransactionSource } from '@/lib/persistence/owner-transaction';
 import { acceptCommandIn, type KeyedCommand } from '@/lib/persistence/runtime-commands';
 
-export type Provider = Pick<ServerPersistenceProvider, 'pool' | 'withTransaction'> & {
+export type Provider = Pick<
+  ServerPersistenceProvider,
+  'pool' | 'withTransaction' | 'runtimeStore'
+> & {
   // Host reservations must use this transaction and roll back with the command.
   reserveGeneration?: (tx: Queryable, executionId: string) => Promise<void>;
+  // Local fast path only. Remote writers still observe the durable fence.
+  cancelExecution?: (executionId: string) => void;
 };
 export interface Scope {
   stageId: string;
@@ -26,6 +35,17 @@ export interface Scope {
 export class Unavailable extends Error {
   constructor() {
     super('Native turn unavailable');
+  }
+}
+
+// The turn and its course exist and are accessible, but the current turn state
+// or course material refuses this command. Existing Unavailable checks still apply.
+export class TurnConflict extends Unavailable {}
+
+// Only the bound on a complete encoded record. Other RangeErrors say nothing about size.
+export class NativeRecordTooLarge extends RangeError {
+  constructor() {
+    super('Native record too large');
   }
 }
 
@@ -96,7 +116,7 @@ export function bounded<T extends { payload: { state: State } }>(record: T) {
     Buffer.byteLength(data) + String(Number.MAX_SAFE_INTEGER).length - String(ref).length >
     64 * 1024
   )
-    throw new RangeError('Native record too large');
+    throw new NativeRecordTooLarge();
   return record;
 }
 
@@ -113,6 +133,8 @@ export interface State {
   position: Position | null;
   pendingTools: string[];
   historySeq: number | null;
+  /** Latest publication and the cursor before its consecutive private records. */
+  publication?: { seq: number; after: number };
 }
 
 export function initialState(
@@ -192,9 +214,13 @@ export type Locked = Awaited<ReturnType<typeof lockedTurn>>;
 
 // The caller owns a fresh transaction including the lock, decision and receipt.
 // Never let an SDK retry reuse an aborted transaction or an old decision.
-export function transactionStore(tx: Queryable) {
+export function transactionStore(
+  tx: Queryable,
+  payloadValidators?: PgRuntimeStoreOptions['payloadValidators'],
+) {
   let used = false;
   return new PgRuntimeStore(tx, {
+    payloadValidators,
     withTransaction: async (body) => {
       if (used) throw new Error('Native append requires a fresh decision');
       used = true;

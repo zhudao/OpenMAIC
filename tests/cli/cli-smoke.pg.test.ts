@@ -214,6 +214,35 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('the openmaic command', () => {
     });
   });
 
+  it('reads programming samples and refuses an unknown study without provisioning a sandbox', async () => {
+    const samples = await finished(['studies', 'samples']);
+    expect(samples.code).toBe(0);
+    expect(samples.lines[0]?.samples).toContainEqual(
+      expect.objectContaining({ ref: expect.objectContaining({ id: expect.any(String) }) }),
+    );
+    const missing = await finished(['studies', 'show', '00000000-0000-0000-0000-000000000000']);
+    expect(missing.code).toBe(4);
+    expect(missing.stderr).toContain('PBL_NOT_FOUND');
+  }, 30_000);
+
+  it('sends a guided message and requires confirmation before a restart', async () => {
+    const id = '00000000-0000-4000-8000-000000000000';
+    const turn = await finished([
+      'studies',
+      'message',
+      id,
+      'map',
+      'Where next?',
+      '--revision',
+      '1',
+    ]);
+    expect(turn.code).toBe(4);
+    expect(turn.stderr).toContain('PBL_NOT_FOUND');
+    const restart = await finished(['studies', 'restart', id, '--revision', '1']);
+    expect(restart.code).toBe(2);
+    expect(restart.stderr).toContain('--yes');
+  }, 30_000);
+
   it('follows a course to its end', async () => {
     const { code, lines } = await finished([
       ...['generate', 'Teach photosynthesis', '--follow'],
