@@ -4,7 +4,12 @@ import type { Queryable } from '@openmaic/storage/runtime/pg';
 import { authorizeCourseRead } from '@/lib/server/courses/access';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 import { withRuntimeStorageSharedLock } from '@/lib/utils/chat-storage-lock';
-import { commitBoardEdit, prepareBoardEdit, type BoardBase } from './publication-board';
+import {
+  commitBoardEdit,
+  prepareBoardEdit,
+  PublicationConflict,
+  type BoardBase,
+} from './publication-board';
 import type { TurnEvent } from './events';
 import { records, type Entry } from './revealed-history';
 import {
@@ -30,7 +35,8 @@ type Publish = Source & {
   turnSeq: number;
   controlSeq: number;
 };
-type Published = {
+export type Published = {
+  framePin: string;
   boardSeq: number;
   sessionId: string;
   digest: BoardBase['digest'];
@@ -97,6 +103,7 @@ async function lookup(
       return { replay: Number(rows[0].seq) };
     }
   }
+  if (state.pendingDisplay !== undefined) throw new TurnConflict();
   return { edit, previous, turn, source };
 }
 
@@ -104,12 +111,14 @@ async function lookup(
 // the same turn owns its own base and never inherits unpublished edits.
 async function prepare(provider: Provider, scope: Scope, candidate: Candidate) {
   const { turn, source, edit, previous } = candidate;
-  const base: BoardBase | undefined = previous && {
+  let base: BoardBase | undefined = previous && {
+    basePin: previous.framePin,
     sessionId: previous.sessionId,
     lastSeq: previous.boardSeq,
     digest: previous.digest,
   };
   const start = previous?.source.seq ?? turn.state.turnSeq + 1;
+  let reachedText = false;
   for await (const { entry, seq } of records(
     provider.pool,
     scope,
@@ -119,17 +128,25 @@ async function prepare(provider: Provider, scope: Scope, candidate: Candidate) {
     new AbortController().signal,
     true,
   )) {
-    if (entry.state.executionId !== turn.state.executionId) throw new TurnConflict();
+    if (entry.state.executionId !== turn.state.executionId) break;
     if (entry.type !== 'output') continue;
     const begin = seq === previous?.source.seq ? previous.source.event + 1 : 0;
     const end = seq === source.seq ? source.event : entry.events.length;
-    for (const e of entry.events.slice(begin, end).reverse()) {
+    for (let event = end - 1; event >= begin; event--) {
+      const e = entry.events[event];
+      if (!reachedText && e.type === 'text' && e.text.length) {
+        const p = turn.state.position;
+        if (p?.seq !== seq || p.event !== event || p.offset !== e.text.length)
+          throw new TurnConflict();
+        reachedText = true;
+      }
       if (e.type === 'whiteboard_edit') throw new TurnConflict();
       if (e.type === 'whiteboard_base') {
         if (base) throw new TurnConflict();
-        return prepareBoardEdit(provider, scope, e, edit.payload);
+        base = e;
       }
     }
+    if (!previous && base && reachedText) break;
   }
   if (!base) throw new TurnConflict();
   return prepareBoardEdit(provider, scope, base, edit.payload);
@@ -161,19 +178,18 @@ export async function publishWhiteboardEdit(
   const authorize = () => authorizeCourseRead(provider.pool, principal, stageId);
   const need = new Error('Prepare whiteboard outside the write transaction');
   let candidate: Candidate | undefined;
-  let ready: Awaited<ReturnType<typeof prepare>> | undefined;
+  let ready: Awaited<ReturnType<typeof prepare>> | TurnConflict | undefined;
 
   async function apply(tx: Queryable) {
     const turn = await lockCommandTurn(tx, scope);
     const { state } = turn;
     if (
-      turn.expired ||
-      !['running', 'generated'].includes(state.status) ||
       state.controllerId !== controllerId ||
       state.controlSeq !== controlSeq ||
       state.turnSeq !== turnSeq
     )
-      throw new TurnConflict();
+      throw new PublicationConflict('stale_control');
+    if (turn.expired || !['running', 'generated'].includes(state.status)) throw new TurnConflict();
     const item = await lookup(tx, scope, turn, source);
     if ('replay' in item) return { id: instanceId, seq: item.replay };
     if (!candidate) {
@@ -184,14 +200,16 @@ export async function publishWhiteboardEdit(
       !ready ||
       state.executionId !== candidate.turn.state.executionId ||
       state.publication?.seq !== candidate.turn.state.publication?.seq ||
-      item.edit.payload.operationId !== ready.payload.operationId
+      item.edit.payload.operationId !== candidate.edit.payload.operationId
     )
       throw new TurnConflict();
+    if (ready instanceof TurnConflict) throw ready;
     const result = await commitBoardEdit(tx, scope, ready);
     // The board lock can outlast a running writer's lease. Roll back both
     // effects if it expired while this transaction held the chat lock.
     if (state.status === 'running' && turnExpired(state, await clock(tx), scope.learnerKey))
       throw new TurnConflict();
+    state.pendingDisplay = turn.seq + 1;
     state.publication = {
       seq: turn.seq + 1,
       after: state.publication?.seq === turn.seq ? state.publication.after : turn.seq,
@@ -223,6 +241,8 @@ export async function publishWhiteboardEdit(
           ready = await prepare(provider, scope, candidate);
         } catch (cause) {
           if (!(cause instanceof TurnConflict)) throw cause;
+          // Report the original cause only if the same unpublished edit still wins the checks.
+          ready = cause;
         }
         continue;
       }

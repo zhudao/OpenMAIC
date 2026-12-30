@@ -12,9 +12,11 @@ import {
   type Provider,
   type Scope,
   type State,
+  type EditSource,
   type Position,
 } from './turn-log';
 import { historicalTools, type Marker } from './tool-history';
+import type { FrameConfirmation } from './whiteboard-frame';
 import type { TurnEvent } from './events';
 import type { PreparedTurn } from './execute-turn';
 
@@ -53,10 +55,11 @@ export type Entry = { version: 1; state: State } & (
       selection?: { sceneId: string; discussionActionId?: string };
     }
   | { type: 'replace'; command: { question: string; position: Position | null; turnSeq: number } }
-  | { type: 'output'; executionId: string; events: TurnEvent[] }
+  | { type: 'output'; executionId: string; events: TurnEvent[]; priorEdit?: State['lastEdit'] }
   | { type: 'checkpoint'; history: Checkpoint }
-  | { type: 'whiteboard_published' }
-  | { type: 'continue' | 'interrupted' | 'heartbeat' | 'progress' | 'leave' | 'stop' }
+  | { type: 'whiteboard_published'; source: EditSource }
+  | { type: 'progress'; command: { frame?: FrameConfirmation } }
+  | { type: 'continue' | 'interrupted' | 'heartbeat' | 'leave' | 'stop' }
 );
 function valid(ok: unknown): asserts ok {
   if (!ok) throw new Error('Invalid Native text history');

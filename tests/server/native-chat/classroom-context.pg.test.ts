@@ -458,9 +458,13 @@ describe.skipIf(!url)('Native classroom context', () => {
         receipt: { id },
         run,
       } = await launch('Draw', selection);
-      play([call('read_scene', { sceneId: 'missing' })], [delegate()], [draw()], 'Visible', [
-        call('cue_user'),
-      ]);
+      play(
+        [call('read_scene', { sceneId: 'missing' })],
+        [delegate()],
+        [call('wb_read')],
+        'Visible',
+        [call('cue_user')],
+      );
       await run!();
       const reader = classroomReader(provider, scope(id));
       const snap = await reader.snapshot(await reader.current(), new AbortController().signal);
@@ -470,7 +474,7 @@ describe.skipIf(!url)('Native classroom context', () => {
       await next.run!();
       for (const director of [true, false]) {
         expect(sent(director)).toContain('read_scene → error');
-        expect(sent(director)).not.toMatch(/ZPRIVATE|wb_draw_text →/);
+        expect(sent(director)).not.toMatch(/ZPRIVATE|wb_(?:read|draw_text) →/);
       }
     });
 
@@ -524,6 +528,7 @@ describe.skipIf(!url)('Native classroom context', () => {
       expect(log.filter((e) => e.type.startsWith('whiteboard_'))).toEqual([
         {
           type: 'whiteboard_base',
+          basePin: null,
           sessionId: null,
           lastSeq: null,
           digest: await sha256Canonical(null),
@@ -536,7 +541,7 @@ describe.skipIf(!url)('Native classroom context', () => {
       for (const director of [true, false]) expect(sent(director)).not.toContain('EXTERNAL');
     });
 
-    it('shares acknowledged edits across roles but hides them from readers, retries and the next turn', async () => {
+    it('shares rehearsals across roles but keeps drawing data out of playback and the next turn', async () => {
       selection.agents.push({ source: 'builtin', id: 'default-2' });
       const key = randomUUID();
       const {
@@ -545,8 +550,10 @@ describe.skipIf(!url)('Native classroom context', () => {
       } = await launch('Draw', selection, key);
       play(
         [delegate()],
+        'Seen TAIL',
+        [delegate()],
         [call('wb_open'), draw()],
-        'Seen HIDDEN',
+        'HIDDEN',
         [delegate('default-2')],
         [call('wb_read'), call('wb_clear')],
         'ZSECOND',
@@ -579,7 +586,7 @@ describe.skipIf(!url)('Native classroom context', () => {
         expect(log.indexOf(edit)).toBeLessThan(log.indexOf(pair[1]));
       }
       expect(sent(true)).toContain('ZPRIVATE');
-      expect(prompts.filter((p) => p.source === 'pi-chat-native-child')[2].text).toContain(
+      expect(prompts.filter((p) => p.source === 'pi-chat-native-child')[3].text).toContain(
         'ZPRIVATE',
       );
       expect(sent(false)).not.toContain('committedSeq');
@@ -603,16 +610,21 @@ describe.skipIf(!url)('Native classroom context', () => {
       });
       expect(snap.status).toBe('generated');
       expect(JSON.stringify(frames)).toContain('Seen');
+      expect(snap.actions?.map((a) => a.kind)).toEqual(
+        log.filter((e) => e.type.startsWith('whiteboard_')).map((e) => e.type),
+      );
       expect(JSON.stringify([snap, frames])).not.toMatch(
-        /ZPRIVATE|whiteboard_edit|whiteboard_base|whiteboard_panel|wb_draw/,
+        /ZPRIVATE|operationId|basePin|sessionId|wb_draw/,
       );
       const f = snap.fragments.find((f) => f.text.startsWith('Seen'))!;
+      const hidden = snap.fragments.find((f) => f.text === 'HIDDEN')!;
+      await expect(replace(id, hidden, 0)).rejects.toThrow(TurnConflict);
       const next = await replace(id, f, 4);
       script();
       await next.run!();
       for (const director of [true, false]) {
         expect(sent(director)).toContain('Seen');
-        expect(sent(director)).not.toMatch(/ZPRIVATE|HIDDEN|ZSECOND/);
+        expect(sent(director)).not.toMatch(/ZPRIVATE|HIDDEN|ZSECOND|Seen TAIL/);
       }
     });
     it('previews the private state for both models and never reuses it for another execution', async () => {
@@ -820,13 +832,43 @@ describe.skipIf(!url)('Native classroom context', () => {
         expect(
           await publishWhiteboardEdit(provider, principal, { ...command, commandId: randomUUID() }),
         ).toEqual(receipt);
+        if (boardSeq === 0) {
+          // A handoff is no longer the last public frame once an edit commits.
+          expect((await reader.deliver(pending[1], signal, async () => {})).done).toBe(false);
+        }
+        await controlClassroomTurn(provider, principal, id, {
+          type: 'progress',
+          controllerId,
+          turnSeq,
+          controlSeq,
+          commandId: randomUUID(),
+          position: null,
+          frame: {
+            kind: 'displayed',
+            publicationSeq: receipt.seq,
+            digest: await sha256Canonical(state.whiteboard),
+          },
+        });
       }
-      // A slow reader must deliver the handoff, then close even if private
-      // publication records advanced the tail before it could send that frame.
+      // Each publication and confirmation updates the original source, in order.
       await follow(collect);
-      expect(pending).toHaveLength(2);
-      expect((await reader.deliver(pending[0], signal, async () => {})).done).toBe(false);
-      expect((await reader.deliver(pending[1], signal, async () => {})).done).toBe(true);
+      expect(pending).toHaveLength(2 + edits.length * 2);
+      for (const [i, { source }] of edits.entries()) {
+        const published = pending[2 + i * 2].frame;
+        const action = { kind: 'whiteboard_edit', seq: source.seq + 1, event: source.event };
+        if (published.type !== 'turn') throw Error('Missing publication frame');
+        const publication = { publicationSeq: published.seq };
+        expect(published).toMatchObject({ type: 'turn', actions: [{ ...action, publication }] });
+        expect(pending[3 + i * 2].frame).toMatchObject({
+          type: 'turn',
+          actions: [{ ...action, publication: { ...publication, confirmation: 'displayed' } }],
+        });
+      }
+      for (const [i, d] of pending.entries()) {
+        expect((await reader.deliver(d, signal, async () => {})).done).toBe(
+          i === pending.length - 1,
+        );
+      }
       const snap = await reader.snapshot(await reader.current(), signal);
       expect(snap.position).toBeNull();
       expect(await provider.runtimeStore.listRecords(sessionId)).toMatchObject(
@@ -927,6 +969,7 @@ describe.skipIf(!url)('Native classroom context', () => {
           expect.objectContaining({ lastSeq: null }),
           {
             type: 'whiteboard_base',
+            basePin: expect.any(String),
             sessionId: state.sessionId,
             lastSeq: 0,
             digest: await sha256Canonical(state.whiteboard),
